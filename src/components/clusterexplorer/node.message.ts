@@ -10,7 +10,12 @@ import { NODE_TYPES } from './explorer';
  * For example, display an "Error" dummy node when failing to get children of expandable parent.
  */
 export class MessageNode extends ClusterExplorerNodeImpl implements ClusterExplorerMessageNode {
-    constructor(readonly text: string, readonly diagnostic?: string) {
+    constructor(
+        readonly text: string,
+        readonly diagnostic?: string,
+        readonly command?: vscode.Command,
+        readonly icon?: vscode.ThemeIcon
+    ) {
         super(NODE_TYPES.error);
     }
     readonly nodeType = NODE_TYPES.error;
@@ -18,6 +23,12 @@ export class MessageNode extends ClusterExplorerNodeImpl implements ClusterExplo
         const treeItem = new vscode.TreeItem(this.text, vscode.TreeItemCollapsibleState.None);
         if (this.diagnostic) {
             treeItem.tooltip = this.diagnostic;
+        }
+        if (this.command) {
+            treeItem.command = this.command;
+        }
+        if (this.icon) {
+            treeItem.iconPath = this.icon;
         }
         return treeItem;
     }
