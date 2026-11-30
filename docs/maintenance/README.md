@@ -35,7 +35,8 @@ passed for that commit.
 
 This is what the pipeline does:
 
-1. Install dependencies, lint, and compile the project.
+1. Install locked dependencies from the configured feed (failing if
+   `package.json` or `package-lock.json` changes), lint, and compile the project.
 2. Check that `publishVersion` matches `package.json`.
 3. Create the VSIX file and generate its manifest.
 4. Sign the manifest and save the VSIX, manifest, and signature in the

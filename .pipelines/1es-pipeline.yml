@@ -47,6 +47,7 @@ extends:
               NPM_CONFIG_REGISTRY: $(AZURE_ARTIFACTS_FEED)
               NPM_CONFIG_REPLACE_REGISTRY_HOST: npmjs
               NPM_CONFIG_USERCONFIG: $(Agent.TempDirectory)/release.npmrc
+              NPM_CONFIG_CACHE: $(Agent.TempDirectory)/npm-cache-$(System.JobId)-$(System.JobAttempt)
             templateContext:
               outputs:
                 - output: pipelineArtifact
@@ -79,15 +80,25 @@ extends:
               # BUILD AND PACKAGE
               # =====================================================
 
-              - script: |
-                  set -e
+              - bash: |
+                  set -euo pipefail
                   node <<'NODE'
                   const fs = require('node:fs');
-                  const feed = process.env.NPM_CONFIG_REGISTRY;
-                  if (!feed || !/^https:\/\/[^\s]+\/_packaging\/[^\s/]+\/npm\/registry\/$/.test(feed)) {
-                    throw new Error('Set AZURE_ARTIFACTS_FEED to the configured Azure Artifacts npm registry URL ending in /npm/registry/.');
+                  const value = process.env.NPM_CONFIG_REGISTRY;
+                  let registry;
+                  try {
+                    registry = new URL(value);
+                  } catch {
+                    throw new Error('Set AZURE_ARTIFACTS_FEED to the configured Azure Artifacts npm registry URL.');
                   }
-                  fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, `registry=${feed}\nalways-auth=true\n`);
+                  if (registry.protocol !== 'https:' ||
+                      !(registry.hostname === 'pkgs.dev.azure.com' ||
+                        registry.hostname.endsWith('.pkgs.visualstudio.com')) ||
+                      !/\/_packaging\/[^/]+\/npm\/registry\/$/.test(registry.pathname) ||
+                      registry.username || registry.password || registry.search || registry.hash) {
+                    throw new Error('AZURE_ARTIFACTS_FEED must be an HTTPS Azure Artifacts npm registry URL without credentials.');
+                  }
+                  fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, `registry=${registry.href}\n`, { mode: 0o600 });
                   NODE
                 displayName: Configure npm feed
 
@@ -96,8 +107,11 @@ extends:
                 inputs:
                   workingFile: $(NPM_CONFIG_USERCONFIG)
 
-              - script: npm ci
-                displayName: Install npm dependencies (npm ci)
+              - bash: |
+                  set -euo pipefail
+                  npm ci
+                  git diff --exit-code -- package.json package-lock.json
+                displayName: Restore locked npm dependencies through feed
 
               - script: npm run lint
                 displayName: Run ESLint
