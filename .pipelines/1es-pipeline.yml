@@ -16,11 +16,8 @@ resources:
 parameters:
   - name: nodeVersion
     type: string
-    default: 20.x
+    default: 22.x
   - name: publishVersion
-    type: string
-    default: ""
-  - name: token
     type: string
     default: ""
 
@@ -43,14 +40,21 @@ extends:
           - repository: vscode-kubernetes-tools
 
     stages:
-      - stage: Stage
+      - stage: Build
         jobs:
-          - job: HostJob
+          - job: BuildAndSign
+            variables:
+              NPM_CONFIG_REGISTRY: $(AZURE_ARTIFACTS_FEED)
+              NPM_CONFIG_REPLACE_REGISTRY_HOST: npmjs
+              NPM_CONFIG_USERCONFIG: $(Agent.TempDirectory)/release.npmrc
             templateContext:
               outputs:
                 - output: pipelineArtifact
                   targetPath: $(Pipeline.Workspace)/vscode-extension-staging
                   artifactName: vscode-extension-signed
+                - output: pipelineArtifact
+                  targetPath: $(Pipeline.Workspace)/vscode-publishing-tools
+                  artifactName: vscode-publishing-tools
             steps:
               # =====================================================
               # PREREQUISITES
@@ -74,6 +78,23 @@ extends:
               # =====================================================
               # BUILD AND PACKAGE
               # =====================================================
+
+              - script: |
+                  set -e
+                  node <<'NODE'
+                  const fs = require('node:fs');
+                  const feed = process.env.NPM_CONFIG_REGISTRY;
+                  if (!feed || !/^https:\/\/[^\s]+\/_packaging\/[^\s/]+\/npm\/registry\/$/.test(feed)) {
+                    throw new Error('Set AZURE_ARTIFACTS_FEED to the configured Azure Artifacts npm registry URL ending in /npm/registry/.');
+                  }
+                  fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, `registry=${feed}\nalways-auth=true\n`);
+                  NODE
+                displayName: Configure npm feed
+
+              - task: npmAuthenticate@0
+                displayName: Authenticate npm feed
+                inputs:
+                  workingFile: $(NPM_CONFIG_USERCONFIG)
 
               - script: npm ci
                 displayName: Install npm dependencies (npm ci)
@@ -103,26 +124,11 @@ extends:
 
               - script: |
                   set -e
-                  echo "Generating VSIX package with pinned vsce..."
-                  npx --yes @vscode/vsce@3.9.1 --version
-                  npx --yes @vscode/vsce@3.9.1 package
-                displayName: "Generate VSIX"
-
-              # Find and copy the VSIX to the workspace dir.
-              - script: |
-                  set -e
-                  echo "Finding .vsix file..."
-                  VSIX_PATH=$(find . -maxdepth 2 -type f -name "*.vsix" -print -quit)
-
-                  if [ -z "$VSIX_PATH" ]; then
-                    echo "No .vsix file found!" >&2
-                    exit 1
-                  fi
-
-                  echo "Found: $VSIX_PATH"
+                  echo "Generating VSIX package with lockfile-installed vsce..."
+                  ./node_modules/.bin/vsce --version
                   mkdir -p "$(Pipeline.Workspace)/vscode-extension-staging"
-                  cp "$VSIX_PATH" "$(Pipeline.Workspace)/vscode-extension-staging/"
-                displayName: "Copy VSIX to staging directory"
+                  npm run package -- --out "$(Pipeline.Workspace)/vscode-extension-staging/extension.vsix"
+                displayName: "Generate VSIX"
 
               - script: ls -la "$(Pipeline.Workspace)/vscode-extension-staging"
                 displayName: "List staging directory"
@@ -131,15 +137,17 @@ extends:
               # MANIFEST GENERATION AND SIGNING
               # =====================================================
 
-              - pwsh: |
-                  $vsixFile = Get-ChildItem "$(Pipeline.Workspace)/vscode-extension-staging/*.vsix" | Select-Object -First 1
-                  Write-Host "Generating manifest for: $($vsixFile.FullName)"
-                  npx --yes '@vscode/vsce@3.9.1' generate-manifest -i $vsixFile.FullName -o "$(Pipeline.Workspace)/vscode-extension-staging/extension.manifest"
+              - script: |
+                  set -e
+                  VSIX_PATH="$(Pipeline.Workspace)/vscode-extension-staging/extension.vsix"
+                  echo "Generating manifest for: $VSIX_PATH"
+                  ./node_modules/.bin/vsce generate-manifest -i "$VSIX_PATH" -o "$(Pipeline.Workspace)/vscode-extension-staging/extension.manifest"
                 displayName: "Generate extension manifest"
 
-              - pwsh: |
-                  Copy-Item "$(Pipeline.Workspace)/vscode-extension-staging/extension.manifest" "$(Pipeline.Workspace)/vscode-extension-staging/extension.signature.p7s"
-                  Write-Host "Prepared manifest for signing"
+              - script: |
+                  set -e
+                  cp "$(Pipeline.Workspace)/vscode-extension-staging/extension.manifest" "$(Pipeline.Workspace)/vscode-extension-staging/extension.signature.p7s"
+                  echo "Prepared manifest for signing"
                 displayName: "Prepare manifest for signing"
 
               - task: EsrpCodeSigning@5
@@ -173,20 +181,77 @@ extends:
               - script: ls -la "$(Pipeline.Workspace)/vscode-extension-staging"
                 displayName: "List staging directory (post-sign)"
 
-              - task: Bash@3
-                displayName: "Publish VSIX to Marketplace (vsce@3.9.1)"
+              # Preserve symlinks, native dependencies, and the matching Node runtime.
+              - script: |
+                  set -euo pipefail
+                  NODE_ROOT="$(node -p "require('node:path').dirname(require('node:path').dirname(process.execPath))")"
+                  mkdir -p "$(Pipeline.Workspace)/vscode-publishing-tools"
+                  tar -czf "$(Pipeline.Workspace)/vscode-publishing-tools/tools.tar.gz" \
+                    -C "$NODE_ROOT" bin lib -C "$PWD" node_modules
+                displayName: Archive locked publishing tools and Node runtime
+
+      - stage: Publish
+        dependsOn: Build
+        jobs:
+          - job: PublishMarketplace
+            templateContext:
+              type: releaseJob
+              isProduction: true
+              inputs:
+                - input: pipelineArtifact
+                  artifactName: vscode-extension-signed
+                  targetPath: $(Pipeline.Workspace)/vscode-extension-staging
+                - input: pipelineArtifact
+                  artifactName: vscode-publishing-tools
+                  targetPath: $(Pipeline.Workspace)/vscode-publishing-tools
+            steps:
+              - script: |
+                  set -euo pipefail
+                  if ! command -v az >/dev/null 2>&1; then
+                    if [ "$(id -u)" -eq 0 ]; then
+                      tdnf install -y azure-cli
+                    else
+                      sudo tdnf install -y azure-cli
+                    fi
+                  fi
+                  az version
+                displayName: Install Azure CLI
+
+              - script: |
+                  set -euo pipefail
+                  TOOLS_PATH="$(Pipeline.Workspace)/vscode-publishing-runtime"
+                  RELEASE_PATH="$(Pipeline.Workspace)/vscode-extension-staging"
+                  VERIFY_LOG="$(Agent.TempDirectory)/publisher-signature-verification.log"
+                  mkdir -p "$TOOLS_PATH"
+                  tar -xzf "$(Pipeline.Workspace)/vscode-publishing-tools/tools.tar.gz" -C "$TOOLS_PATH"
+                  "$TOOLS_PATH/bin/node" "$TOOLS_PATH/node_modules/@vscode/vsce/vsce" --version
+                  "$TOOLS_PATH/bin/node" "$TOOLS_PATH/node_modules/@vscode/vsce/vsce" verify-signature \
+                    --packagePath "$RELEASE_PATH/extension.vsix" \
+                    --manifestPath "$RELEASE_PATH/extension.manifest" \
+                    --signaturePath "$RELEASE_PATH/extension.signature.p7s" 2>&1 | tee "$VERIFY_LOG"
+                  if ! grep -Fq "Primary signature type: publisher primary signature" "$VERIFY_LOG"; then
+                    echo "The release must have a verified publisher primary signature." >&2
+                    exit 1
+                  fi
+                displayName: Verify publisher signature on the release artifact
+                workingDirectory: $(Pipeline.Workspace)
+
+              - task: AzureCLI@2
+                displayName: "Publish VSIX to Marketplace"
                 inputs:
-                  targetType: inline
-                  script: |
-                    set -e
-                    npx --yes @vscode/vsce@3.9.1 --version
-
-                    VSIX_PATH=$(find "$(Pipeline.Workspace)/vscode-extension-staging/" -type f -name "*.vsix" | head -n 1)
-                    MANIFEST_PATH="$(Pipeline.Workspace)/vscode-extension-staging/extension.manifest"
-                    SIGNATURE_PATH="$(Pipeline.Workspace)/vscode-extension-staging/extension.signature.p7s"
-
-                    echo "Publishing VSIX package: $VSIX_PATH"
-                    npx --yes @vscode/vsce@3.9.1 publish --pat "$TOKEN" --packagePath "$VSIX_PATH" --manifestPath "$MANIFEST_PATH" --signaturePath "$SIGNATURE_PATH"
+                  azureSubscription: VSCode-Marketplace-Publish
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  workingDirectory: $(Pipeline.Workspace)
+                  inlineScript: |
+                    set -euo pipefail
+                    TOOLS_PATH="$(Pipeline.Workspace)/vscode-publishing-runtime"
+                    RELEASE_PATH="$(Pipeline.Workspace)/vscode-extension-staging"
+                    "$TOOLS_PATH/bin/node" "$TOOLS_PATH/node_modules/@vscode/vsce/vsce" publish \
+                      --azure-credential \
+                      --packagePath "$RELEASE_PATH/extension.vsix" \
+                      --manifestPath "$RELEASE_PATH/extension.manifest" \
+                      --signaturePath "$RELEASE_PATH/extension.signature.p7s"
                 env:
-                  TOKEN: ${{ parameters.token }}
+                  VSCE_AZURE_CREDENTIAL_TIMEOUT: 60000
 
