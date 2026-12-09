@@ -57,31 +57,30 @@ The [Create GitHub Release workflow](../../.github/workflows/main.yml) creates t
 GitHub release separately. It is not started automatically by the Azure DevOps
 pipeline.
 
-First, create the version tag at the source commit used by the successful Azure
-DevOps run, then start the workflow from that tag. Using the GitHub CLI, replace
-the example values below:
+After confirming Marketplace publication succeeded, start the workflow from
+`main` and pass the full source commit used by the successful Azure DevOps run.
+Using the GitHub CLI, replace the example values below:
 
 ```bash
-VERSION="x.y.z"
 SOURCE_COMMIT="full-source-commit-sha-from-the-azure-checkout"
 REPOSITORY="vscode-kubernetes-tools/vscode-kubernetes-tools"
 
-gh api --method POST "repos/$REPOSITORY/git/refs" \
-  -f "ref=refs/tags/$VERSION" \
-  -f "sha=$SOURCE_COMMIT"
-
-gh workflow run main.yml --repo "$REPOSITORY" --ref "$VERSION"
+gh workflow run main.yml --repo "$REPOSITORY" --ref main \
+  -f "source_commit=$SOURCE_COMMIT"
 ```
 
-If the tag already exists, check that it points to the same source commit before
-running the workflow. Do not move an existing release tag or run from a newer
-`main`. The tagged commit must contain the release workflow.
+The workflow checks out that exact commit, not the latest source on `main`.
+It creates the version tag if missing, reuses it if it already points to the
+same commit, and fails rather than moving a conflicting tag. The workflow token
+must be permitted to create release tags. Confirming the source commit belongs
+to the successful Marketplace run remains the operator's responsibility.
 
 This is what the workflow does:
 
-1. Read the version from `package.json`.
+1. Validate the source commit and read its version from `package.json`.
 2. Read the matching section in `CHANGELOG.md`.
-3. Create a published GitHub release with that version and release notes.
+3. Create or verify the version tag at that source commit.
+4. Create a published GitHub release with that version and release notes.
 
 The workflow does not rebuild the extension or publish to Marketplace. No VSIX,
 manifest, or signature needs to be attached to the GitHub release. Install the
