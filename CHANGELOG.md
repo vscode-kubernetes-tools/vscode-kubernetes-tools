@@ -1,5 +1,23 @@
 # Change Log
 
+## [2.0.0]
+
+### Breaking changes
+
+* Require VS Code 1.146.0 or later. (#2104)
+* Remove the deprecated Kubernetes Dashboard command. (#2081)
+
+### Improvements and fixes
+
+* Add a restart command for Kubernetes resources. (#1901)
+* Recognize local Kustomize patch files without treating them as complete resources for schema validation and linting. (#2009)
+* Respect YAML exclusion annotations when linting, clear stale diagnostics, and refresh lint results when configuration changes. (#2008)
+* Harden Kubernetes, Helm, Azure CLI, Minikube, image-tool, Git, and WSL command execution by passing arguments without shell interpolation.
+* Preserve namespace boundaries in Helm release operations and Deployment reference links. (#2073, #2084)
+* Restrict the Swagger proxy and downloads. (#2081)
+* Make the extension debug configuration self-contained. (#2100)
+* Update dependencies, including security fixes, and migrate signed Marketplace publishing to managed identity. (#2102)
+
 ## [1.4.1]
 
 * Dependabot PRs
