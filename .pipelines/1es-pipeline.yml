@@ -67,7 +67,7 @@ extends:
                 inputs:
                   versionSpec: ${{ parameters.nodeVersion }}
 
-              # .NET SDK required by EsrpCodeSigning@5 task.
+              # .NET SDK required for ESRP signing.
               - task: UseDotNet@2
                 displayName: Install .NET SDK (required for ESRP signing)
                 inputs:
@@ -145,7 +145,7 @@ extends:
                   echo "Prepared manifest for signing"
                 displayName: "Prepare manifest for signing"
 
-              - task: EsrpCodeSigning@5
+              - task: EsrpCodeSigning@6
                 displayName: Sign extension manifest with ESRP
                 inputs:
                   ConnectedServiceName: "ESRP-AME-AZCU"
