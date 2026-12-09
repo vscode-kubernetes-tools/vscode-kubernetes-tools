@@ -16,9 +16,13 @@ To make a new release and publish it to the Marketplace, follow these steps.
 The [Azure DevOps release pipeline](../../.pipelines/1es-pipeline.yml) builds,
 signs, and publishes the extension to the Visual Studio Marketplace.
 
-Maintainers configure the authenticated package registry and publishing identity
-in Azure DevOps. Environment-specific setup and access instructions are maintained
-separately in the team's release runbook.
+Dependencies are restored through the public npm proxy at
+`https://packagefeedproxy.microsoft.io/npm/`. No feed credentials or
+`AZURE_ARTIFACTS_FEED` variable are needed. Keep public npm URLs in the lockfile;
+the pipeline redirects those requests through the proxy.
+
+Maintainers configure the publishing identity in Azure DevOps. Environment-specific
+setup and access instructions are maintained separately in the team's release runbook.
 
 Marketplace publication uses managed identity authentication, not a publishing
 PAT. The release pipeline must be authorized to use the publishing service
