@@ -119,22 +119,23 @@ extends:
               - script: npm run compile
                 displayName: Run Compile
 
-              # fail fast if publishVersion is empty or doesn't match package.json.
               - script: |
                   set -e
-                  PUBLISH_VER="${{ parameters.publishVersion }}"
-                  if [ -z "$PUBLISH_VER" ]; then
-                    echo "publishVersion parameter is empty. Pass the version to release, e.g. 1.3.29" >&2
-                    exit 1
-                  fi
-                  PKG_VER=$(node -p "require('./package.json').version")
-                  echo "package.json version: $PKG_VER"
-                  echo "publishVersion param: $PUBLISH_VER"
-                  if [ "$PKG_VER" != "$PUBLISH_VER" ]; then
-                    echo "Mismatch: package.json ($PKG_VER) != publishVersion ($PUBLISH_VER)" >&2
-                    exit 1
-                  fi
+                  node <<'NODE'
+                  const semver = require('semver');
+                  const version = process.env.PUBLISH_VERSION;
+                  if (semver.valid(version) !== version || semver.prerelease(version)) {
+                    throw new Error('publishVersion must be a stable version without a v prefix, e.g. 1.4.2.');
+                  }
+                  const packageVersion = require('./package.json').version;
+                  if (version !== packageVersion) {
+                    throw new Error(`Mismatch: package.json (${packageVersion}) != publishVersion (${version}).`);
+                  }
+                  console.log(`Release version: ${version}`);
+                  NODE
                 displayName: "Verify publishVersion matches package.json"
+                env:
+                  PUBLISH_VERSION: ${{ parameters.publishVersion }}
 
               - script: |
                   set -e
