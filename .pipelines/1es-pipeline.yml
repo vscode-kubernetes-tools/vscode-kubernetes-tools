@@ -44,7 +44,7 @@ extends:
         jobs:
           - job: BuildAndSign
             variables:
-              NPM_CONFIG_REGISTRY: $(AZURE_ARTIFACTS_FEED)
+              NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
               NPM_CONFIG_REPLACE_REGISTRY_HOST: npmjs
               NPM_CONFIG_USERCONFIG: $(Agent.TempDirectory)/release.npmrc
               NPM_CONFIG_CACHE: $(Agent.TempDirectory)/npm-cache-$(System.JobId)-$(System.JobAttempt)
@@ -84,28 +84,9 @@ extends:
                   set -euo pipefail
                   node <<'NODE'
                   const fs = require('node:fs');
-                  const value = process.env.NPM_CONFIG_REGISTRY;
-                  let registry;
-                  try {
-                    registry = new URL(value);
-                  } catch {
-                    throw new Error('Set AZURE_ARTIFACTS_FEED to the configured Azure Artifacts npm registry URL.');
-                  }
-                  if (registry.protocol !== 'https:' ||
-                      !(registry.hostname === 'pkgs.dev.azure.com' ||
-                        registry.hostname.endsWith('.pkgs.visualstudio.com')) ||
-                      !/\/_packaging\/[^/]+\/npm\/registry\/$/.test(registry.pathname) ||
-                      registry.username || registry.password || registry.search || registry.hash) {
-                    throw new Error('AZURE_ARTIFACTS_FEED must be an HTTPS Azure Artifacts npm registry URL without credentials.');
-                  }
-                  fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, `registry=${registry.href}\n`, { mode: 0o600 });
+                  fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, `registry=${process.env.NPM_CONFIG_REGISTRY}\n`, { mode: 0o600 });
                   NODE
                 displayName: Configure npm feed
-
-              - task: npmAuthenticate@0
-                displayName: Authenticate npm feed
-                inputs:
-                  workingFile: $(NPM_CONFIG_USERCONFIG)
 
               - bash: |
                   set -euo pipefail
@@ -268,4 +249,3 @@ extends:
                       --signaturePath "$RELEASE_PATH/extension.signature.p7s"
                 env:
                   VSCE_AZURE_CREDENTIAL_TIMEOUT: 60000
-
