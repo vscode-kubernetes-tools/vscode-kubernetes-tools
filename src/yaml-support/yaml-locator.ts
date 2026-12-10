@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 
 import { parse, findNodeAtPosition } from 'node-yaml-parser';
-import YAML = require('yamljs');
+import * as yaml from 'js-yaml';
 
 export function isMapping(node: YamlNode): node is YamlMap {
     return node.kind === 'MAPPING';
@@ -111,8 +111,9 @@ export class YamlLocator {
             // the document and line lengths from parse method is cached into YamlCachedDocuments to avoid duplicate
             // parse against the same text.
             try {
-                YAML.parse(textDocument.getText()); // this is used to detect errors in the yaml file before actually parse it with the node-yaml-parser lib
-                const { documents, lineLengths } = parse(textDocument.getText());
+                const text = textDocument.getText();
+                yaml.loadAll(text); // Validate the stream before locating nodes with node-yaml-parser.
+                const { documents, lineLengths } = parse(text);
                 this.cache[key].yamlDocs = documents;
                 this.cache[key].lineLengths = lineLengths;
                 this.cache[key].version = textDocument.version;

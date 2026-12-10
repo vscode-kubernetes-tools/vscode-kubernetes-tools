@@ -1295,16 +1295,14 @@
         "rxjs": "^7.8.2",
         "semver": "^7.8.6",
         "shelljs": "^0.10.0",
-        "tar": "^7.5.23",
+        "tar": "^8.1.0",
         "tmp": "^0.2.7",
         "unzipper": "^0.12.5",
         "vscode-uri": "^3.2.0",
-        "yaml-ast-parser": "^0.0.43",
-        "yamljs": "^0.3.0"
+        "yaml-ast-parser": "^0.0.43"
     },
     "devDependencies": {
         "@bendera/vscode-webview-elements": "^0.17.2",
-        "@types/glob": "^9.0.0",
         "@types/js-yaml": "^4.0.9",
         "@types/lodash": "^4.17.27",
         "@types/mkdirp": "^2.0.0",
@@ -1316,29 +1314,33 @@
         "@types/semver": "^7.8.0",
         "@types/shelljs": "^0.10.0",
         "@types/sinon": "^22.0.2",
-        "@types/tar": "^7.0.87",
         "@types/tmp": "^0.2.6",
         "@types/unzipper": "^0.10.9",
         "@types/vscode": "1.146.0",
         "@types/websocket": "^1.0.10",
-        "@types/yamljs": "^0.2.34",
         "@typescript-eslint/eslint-plugin": "^8.74.0",
         "@typescript-eslint/parser": "^8.66.0",
         "@vscode/vsce": "^4.1.1",
         "eslint": "^10.15.0",
         "eslint-webpack-plugin": "^6.0.0",
         "file-loader": "^6.2.0",
-        "glob": "^13.0.6",
+        "glob": "^14.0.7",
         "globals": "^17.14.0",
         "html-webpack-plugin": "^5.6.8",
         "husky": "^9.1.7",
         "lint-staged": "^17.6.2",
-        "mocha": "^11.7.6",
+        "mocha": "^12.0.3",
         "sinon": "^22.1.0",
         "ts-loader": "^9.6.2",
         "typescript": "^6.0.3",
         "webpack": "^5.113.0",
         "webpack-cli": "^7.3.1"
+    },
+    "overrides": {
+        "minimatch": "^11.0.10",
+        "mocha": {
+            "glob": "$glob"
+        }
     },
     "repository": {
         "type": "git",

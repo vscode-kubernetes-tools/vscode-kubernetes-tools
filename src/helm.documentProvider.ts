@@ -1,6 +1,6 @@
 import * as filepath from 'path';
 import * as vscode from 'vscode';
-import * as YAML from 'yamljs';
+import * as yaml from 'js-yaml';
 import { escape as htmlEscape } from 'lodash';
 
 import {
@@ -210,7 +210,7 @@ export class HelmTemplatePreviewDocumentProvider implements vscode.TextDocumentC
 
         if (filepath.basename(relativeTemplatePath) !== 'NOTES.txt') {
             try {
-                YAML.parse(result.stdout);
+                yaml.loadAll(result.stdout);
             } catch (err) {
                 const errorMessage = err instanceof Error ? err.message : String(err);
                 vscode.window.showErrorMessage(`YAML failed to parse: ${errorMessage}`);
