@@ -860,23 +860,6 @@ function quickPickForChart(chartUri: vscode.Uri): vscode.QuickPickItem & { reado
     };
 }
 
-interface Chart {
-    name: string;
-    version: string;
-    appVersion: string;
-}
-
-// Load a chart object
-export function loadChartMetadata(chartDir: string): Chart | undefined {
-    const f = filepath.join(chartDir, "Chart.yaml");
-    try {
-        return yaml.load(readFileSync(f, 'utf8')) as Chart | undefined;
-    } catch (err) {
-        vscode.window.showErrorMessage("Chart.yaml: " + err);
-        return undefined;
-    }
-}
-
 // Given a file, show any charts that this file belongs to.
 export function pickChartForFile(file: string, options: PickChartUIOptions, fn: (path: string) => void) {
     void pickChartForFileAsync(file, options).then((path) => {

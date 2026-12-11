@@ -5,7 +5,7 @@ import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import { Kubectl } from '../../src/kubectl';
 import { RunningProcess } from '../../src/binutilplusplus';
-import { LogsPanel } from '../../src/components/logs/logsWebview';
+import { LogsPanel, renderLogsWebviewHtml } from '../../src/components/logs/logsWebview';
 import { getLogsForContainer, LogsDisplayMode } from '../../src/components/kubectl/logs';
 import { getEvents, EventDisplayMode } from '../../src/components/kubectl/events';
 import { LogsDestination } from '../../src/components/config/config';
@@ -16,6 +16,20 @@ suite('Logs and Events argv security', () => {
     let sandbox: sinon.SinonSandbox;
     setup(() => { sandbox = sinon.createSandbox(); sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined); });
     teardown(() => sandbox.restore());
+
+    test('renders fixed script URIs and a complete Content Security Policy', () => {
+        const html = '<head><meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy}"><script src="index.js"></script><script src="webviewElements.js"></script></head><body>${ansiToHtml}</body>';
+        const rendered = renderLogsWebviewHtml(html, {
+            index: 'vscode-webview://authority/index.js',
+            elements: 'vscode-webview://authority/elements.js',
+            ansi: 'vscode-webview://authority/ansi.js',
+        }, 'vscode-webview://authority');
+        assert.ok(rendered.includes('content="connect-src *; default-src \'none\'; img-src https:; script-src \'unsafe-eval\' \'unsafe-inline\' vscode-webview://authority; style-src \'unsafe-inline\' vscode-webview://authority"'));
+        assert.ok(rendered.includes('src="vscode-webview://authority/index.js"'));
+        assert.ok(rendered.includes('src="vscode-webview://authority/elements.js"'));
+        assert.ok(rendered.includes('<body>vscode-webview://authority/ansi.js</body>'));
+        assert.ok(!rendered.includes('${contentSecurityPolicy}'));
+    });
 
     function fixture() {
         let lease: RunningProcess | undefined;
