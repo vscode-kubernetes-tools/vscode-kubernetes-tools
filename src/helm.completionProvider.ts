@@ -1,11 +1,11 @@
 import * as vscode from 'vscode';
 import { FuncMap } from './helm.funcmap';
 import * as logger from './logger';
-import * as YAML from 'yamljs';
+import * as yaml from 'js-yaml';
 import * as exec from './helm.exec';
 import * as path from 'path';
 import * as _ from 'lodash';
-import { existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 
 export class HelmTemplateCompletionProvider implements vscode.CompletionItemProvider {
 
@@ -43,7 +43,7 @@ export class HelmTemplateCompletionProvider implements vscode.CompletionItemProv
 
     private refreshValues(valsYaml: string) {
         try {
-            this.valuesCache = YAML.load(valsYaml);
+            this.valuesCache = yaml.load(readFileSync(valsYaml, 'utf8'));
         } catch (err) {
             logger.helm.log(err instanceof Error ? err.message : String(err));
             return;

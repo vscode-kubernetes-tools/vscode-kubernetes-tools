@@ -64,6 +64,9 @@ export interface ProcessTerminalExecution {
     terminate(): void;
 }
 
+// Cold Windows terminals initialize PowerShell, .NET, and the native console helper before connecting.
+const PROCESS_TERMINAL_STARTUP_TIMEOUT_MS = process.platform === 'win32' ? 30000 : 10000;
+
 function showInputBox(options: vscode.InputBoxOptions, token?: vscode.CancellationToken): Thenable<string | undefined> {
     return vscode.window.showInputBox(options, token);
 }
@@ -233,7 +236,7 @@ export async function createProcessTerminalLaunch(options: ProcessTerminalOption
         server.listen(0, '127.0.0.1');
     });
     server.on('error', fail);
-    startupTimer = setTimeout(() => fail(new Error('Timed out starting the process terminal.')), 10000);
+    startupTimer = setTimeout(() => fail(new Error('Timed out starting the process terminal.')), PROCESS_TERMINAL_STARTUP_TIMEOUT_MS);
     startupTimer.unref();
     const address = server.address();
     if (!address || typeof address === 'string') {

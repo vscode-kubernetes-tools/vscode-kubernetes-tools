@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as querystring from 'querystring';
 import * as _ from 'lodash';
-import * as YAML from 'yamljs';
+import * as yaml from 'js-yaml';
 
 import * as kuberesources from './kuberesources';
 import { kubefsUri } from './kuberesources.virtualfs';
@@ -162,7 +162,7 @@ function yamlString(node: yl.YamlNode): string | undefined {
         return undefined;
     }
     try {
-        const value: unknown = YAML.parse(node.raw);
+        const value = yaml.load(node.raw);
         return typeof value === 'string' ? value : undefined;
     } catch {
         return undefined;

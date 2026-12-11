@@ -10,9 +10,11 @@ interface RunnerPayload {
     readonly port: number;
 }
 
+const PROCESS_TERMINAL_TEST_TIMEOUT_MS = process.platform === 'win32' ? 40000 : 15000;
+
 suite('Process output terminal security', () => {
     test('runs child output inside a persistent real terminal TTY', async function () {
-        this.timeout(15000);
+        this.timeout(PROCESS_TERMINAL_TEST_TIMEOUT_MS);
         const directory = nativeFs.mkdtempSync(path.join(os.tmpdir(), 'kubectl-terminal-tty-'));
         const childDirectory = path.join(directory, '${workspaceFolder} child cwd');
         nativeFs.mkdirSync(childDirectory);
@@ -83,7 +85,7 @@ suite('Process output terminal security', () => {
     });
 
     test('reads interactive terminal input for login plugins', async function () {
-        this.timeout(15000);
+        this.timeout(PROCESS_TERMINAL_TEST_TIMEOUT_MS);
         const directory = nativeFs.mkdtempSync(path.join(os.tmpdir(), 'kubectl-terminal-input-'));
         const ready = path.join(directory, 'ready');
         const marker = path.join(directory, 'input.json');
@@ -116,7 +118,7 @@ suite('Process output terminal security', () => {
         if (process.platform !== 'win32') {
             this.skip();
         }
-        this.timeout(15000);
+        this.timeout(PROCESS_TERMINAL_TEST_TIMEOUT_MS);
         const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
         const launch = await createProcessTerminalLaunch({
             name: 'Kubernetes PATH Probe',

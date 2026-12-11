@@ -8,6 +8,25 @@ import { Kubectl } from '../../kubectl';
 import { getLogsForContainer, LogsDisplayMode } from '../kubectl/logs';
 import { isLogViewerFollowEnabled, setLogViewerFollowEnabled, isLogViewerTimestampEnabled, setLogViewerTimestampEnabled, getLogViewerSince, setLogViewerSince, getLogViewerTail, setLogViewerTail, getLogViewerDestination, setLogViewerDestination, isLogViewerWrapEnabled, setLogViewerWrapEnabled, isLogViewerAutorunEnabled, LogsDestination } from '../config/config';
 
+export function renderLogsWebviewHtml(html: string, scripts: { readonly index: string; readonly elements: string; readonly ansi: string }, cspSource: string): string {
+    const cspPlaceholder = '${contentSecurityPolicy}';
+    if (!html.includes(cspPlaceholder)) {
+        throw new Error('The logs webview Content Security Policy placeholder is missing.');
+    }
+    const contentSecurityPolicy = [
+        'connect-src *',
+        "default-src 'none'",
+        'img-src https:',
+        `script-src 'unsafe-eval' 'unsafe-inline' ${cspSource}`,
+        `style-src 'unsafe-inline' ${cspSource}`,
+    ].join('; ');
+    return html
+        .replace('index.js', scripts.index)
+        .replace('webviewElements.js', scripts.elements)
+        .replace('${ansiToHtml}', scripts.ansi)
+        .replace(cspPlaceholder, contentSecurityPolicy);
+}
+
 export class LogsPanel extends WebPanel {
     public static readonly viewType = 'vscodeKubernetesLogs';
     public static currentPanels = new Map<string, LogsPanel>();
@@ -170,17 +189,11 @@ export class LogsPanel extends WebPanel {
         );
         const ansiToHtmlElementsSrc = this.panel.webview.asWebviewUri(ansiToHtmlElementsPath);
         const htmlString: string = fs.readFileSync(path.join(logViewAppRootOnDisk, 'index.html'), 'utf8');
-        const meta = `<meta http-equiv="Content-Security-Policy"
-        content="connect-src *;
-            default-src 'none';
-            img-src https:;
-            script-src 'unsafe-eval' 'unsafe-inline' vscode-resource:;
-            style-src vscode-resource: 'unsafe-inline';">`;
-        return `${htmlString}`
-            .replace('index.js', `${logIndexJSSrc}`)
-            .replace('webviewElements.js', `${webviewElementsSrc}`)
-            .replace('${ansiToHtml}', `${ansiToHtmlElementsSrc}`)
-            .replace('<!-- meta http-equiv="Content-Security-Policy" -->', meta);
+        return renderLogsWebviewHtml(htmlString, {
+            index: `${logIndexJSSrc}`,
+            elements: `${webviewElementsSrc}`,
+            ansi: `${ansiToHtmlElementsSrc}`,
+        }, this.panel.webview.cspSource);
     }
 
     private getLogViewerSettings(): object {

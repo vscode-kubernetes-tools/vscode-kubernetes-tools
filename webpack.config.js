@@ -13,7 +13,10 @@ const config = {
     path: path.resolve(__dirname, 'dist'),
     filename: 'extension.js',
     libraryTarget: 'commonjs2',
-    devtoolModuleFilenameTemplate: '../[resource-path]'
+    devtoolModuleFilenameTemplate: '../[resource-path]',
+    clean: {
+      keep: /^logView(?:\/|$)/
+    }
   },
   devtool: 'source-map',
   externals: {
@@ -71,10 +74,6 @@ const config = {
             loader: 'ts-loader'
           }
         ]
-      },
-      {
-          test: /\.yaml$/,
-          use: ['file-loader']
       }
     ]
   },

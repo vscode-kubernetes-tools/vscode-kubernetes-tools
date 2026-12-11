@@ -3,7 +3,8 @@ import * as filepath from 'path';
 import * as querystring from 'querystring';
 import * as tmp from 'tmp';
 import * as vscode from 'vscode';
-import * as YAML from 'yamljs';
+import * as yaml from 'js-yaml';
+import { readFileSync } from 'fs';
 import { Context, ExecResult, ExternalBinary, invokeForResult } from './binutilplusplus';
 import {
     helmChartQuery,
@@ -859,24 +860,6 @@ function quickPickForChart(chartUri: vscode.Uri): vscode.QuickPickItem & { reado
     };
 }
 
-interface Chart {
-    name: string;
-    version: string;
-    appVersion: string;
-}
-
-// Load a chart object
-export function loadChartMetadata(chartDir: string): Chart {
-    const f = filepath.join(chartDir, "Chart.yaml");
-    let c;
-    try {
-        c = YAML.load(f);
-    } catch (err) {
-        vscode.window.showErrorMessage("Chart.yaml: " + err);
-    }
-    return c;
-}
-
 // Given a file, show any charts that this file belongs to.
 export function pickChartForFile(file: string, options: PickChartUIOptions, fn: (path: string) => void) {
     void pickChartForFileAsync(file, options).then((path) => {
@@ -1213,7 +1196,7 @@ export function insertRequirement() {
         }
         const ed = vscode.window.activeTextEditor;
         if (!ed) {
-            logger.log(YAML.stringify(req));
+            logger.log(yaml.dump({ ...req }));
             return;
         }
         ed.insertSnippet(new vscode.SnippetString(req.toString()));
@@ -1233,11 +1216,13 @@ export function searchForChart(name: string): Requirement | undefined {
         vscode.window.showErrorMessage(`Helm repositories file ${reposFile} not found.`);
         return undefined;
     }
-    const repos: HelmRepositoriesFile = YAML.load(reposFile);
+    const repos = yaml.load(readFileSync(reposFile, 'utf8')) as HelmRepositoriesFile;
     let req;
     repos.repositories.forEach((repo) => {
         if (repo.name === parts[0]) {
-            const cache = YAML.load(repo.cache);
+            const cache = yaml.load(readFileSync(repo.cache, 'utf8')) as {
+                entries: Record<string, { version: string }[]>;
+            };
             _.each(cache.entries, (releases, name) => {
                 if (name === parts[1]) {
                     req = new Requirement();

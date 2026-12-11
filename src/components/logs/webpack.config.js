@@ -1,7 +1,30 @@
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const path = require("path");
+const fs = require("fs");
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const HtmlWebPackPlugin = require( 'html-webpack-plugin' );
+const path = require("path");
+
+const htmlTemplatePath = path.resolve(__dirname, "./app/index.html");
+// The static template only needs fixed bundle tags, so emit it without an HTML processing dependency chain.
+const emitHtmlPlugin = {
+  apply(compiler) {
+    compiler.hooks.thisCompilation.tap("EmitLogViewHtml", (compilation) => {
+      compilation.fileDependencies.add(htmlTemplatePath);
+      compilation.hooks.processAssets.tap(
+        {
+          name: "EmitLogViewHtml",
+          stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_SUMMARIZE
+        },
+        () => {
+          const scripts = ["ansiToHtml.js", "index.js", "webviewElements.js"]
+            .map((file) => `<script defer src="${file}"></script>`)
+            .join("");
+          const html = fs.readFileSync(htmlTemplatePath, "utf8").replace("</head>", `${scripts}</head>`);
+          compilation.emitAsset("index.html", new compiler.webpack.sources.RawSource(html), { minimized: true });
+        }
+      );
+    });
+  }
+};
 
 module.exports = {
   entry: {
@@ -14,7 +37,8 @@ module.exports = {
     ],
   },
   output: {
-    path: path.resolve(__dirname, '..', '..', '..', 'dist', 'logView')
+    path: path.resolve(__dirname, '..', '..', '..', 'dist', 'logView'),
+    clean: true
   },
   devtool: "eval-source-map",
   resolve: {
@@ -33,9 +57,6 @@ module.exports = {
     hints: false
   },
   plugins: [
-     new HtmlWebPackPlugin({
-        template: path.resolve( __dirname, './app/index.html' ),
-        filename: 'index.html'
-     })
+    emitHtmlPlugin
   ]
 };
