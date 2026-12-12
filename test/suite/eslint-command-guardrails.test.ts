@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ESLint } from 'eslint';
 
+const workspaceRoot = path.resolve(__dirname, '../../..');
+
 const unsafeTypeScript = [
     'const shell = true; const options = { shell }; void options;',
     'const shell = true; const options = { ["shell"]: shell }; void options;',
@@ -103,11 +105,11 @@ async function lintAll(): Promise<{
         ...unsafeJavaScript.map((source, index) => ({ source, extension: '.js', group: 'unsafe-js', index })),
     ];
     const filePaths = fixtures.map((fixture, index) =>
-        path.join(process.cwd(), 'src', `eslint-command-guardrail-probe-${process.pid}-${index}${fixture.extension}`)
+        path.join(workspaceRoot, 'src', `eslint-command-guardrail-probe-${process.pid}-${index}${fixture.extension}`)
     );
     filePaths.forEach((filePath, index) => fs.writeFileSync(filePath, fixtures[index].source));
     try {
-        const eslint = new ESLint({ cwd: process.cwd(), overrideConfigFile: 'eslint.config.mjs' });
+        const eslint = new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs' });
         const results = await eslint.lintFiles(filePaths);
         const messages = filePaths.map((filePath) => {
             const result = results.find((candidate) => path.resolve(candidate.filePath) === filePath);
