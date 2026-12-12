@@ -102,10 +102,13 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
 }
 
 function terminateProcessTree(child: ChildProcess, environment: NodeJS.ProcessEnv): () => void {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+    if (!child.pid) {
         return () => {};
     }
     if (process.platform === 'win32') {
+        if (child.exitCode !== null || child.signalCode !== null) {
+            return () => {};
+        }
         const key = Object.keys(environment).find((name) => name.toLowerCase() === 'systemroot') ||
             Object.keys(environment).find((name) => name.toLowerCase() === 'windir');
         const systemRoot = key ? environment[key] : undefined;
@@ -130,7 +133,10 @@ function terminateProcessTree(child: ChildProcess, environment: NodeJS.ProcessEn
     try {
         process.kill(-child.pid, 'SIGTERM');
     } catch (_err) {
-        child.kill();
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill();
+        }
+        return () => {};
     }
     const timer = setTimeout(() => {
         try {

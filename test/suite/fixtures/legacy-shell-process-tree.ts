@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 
 const marker = process.argv[2];
@@ -7,19 +7,35 @@ if (!marker) {
 }
 
 if (process.argv[3] === 'helper') {
+    const groupLeader = Number(process.argv[4]);
+    if (!Number.isSafeInteger(groupLeader) || groupLeader <= 0) {
+        throw new Error('Invalid process group leader.');
+    }
     process.on('SIGTERM', () => {});
     fs.writeFileSync(marker, String(process.pid));
-    setInterval(() => {}, 1000);
-} else {
-    const helper = spawn(process.execPath, [__filename, marker, 'helper'], { env: process.env, stdio: 'ignore' });
-    helper.unref();
-    const emitOutput = () => {
-        if (!fs.existsSync(marker)) {
-            setTimeout(emitOutput, 10);
+    const emitAfterLeaderExit = () => {
+        if (isProcessRunning(groupLeader)) {
+            setTimeout(emitAfterLeaderExit, 10);
             return;
         }
         process.stdout.write(Buffer.alloc(20 * 1024 * 1024 + 1, 120));
     };
-    emitOutput();
+    emitAfterLeaderExit();
     setInterval(() => {}, 1000);
+} else {
+    const groupLeader = execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim();
+    const helper = spawn(process.execPath, [__filename, marker, 'helper', groupLeader], {
+        env: process.env,
+        stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    helper.unref();
+}
+
+function isProcessRunning(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
 }

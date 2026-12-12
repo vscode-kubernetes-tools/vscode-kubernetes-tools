@@ -92,6 +92,16 @@ const noCommonJsShellJs = {
     message: "Use src/process.ts with an executable and argument array.",
 };
 
+const noImportEqualsChildProcess = {
+    selector: "TSImportEqualsDeclaration[moduleReference.type='TSExternalModuleReference'][moduleReference.expression.value=/^(?:node:)?child_process$/]",
+    message: "Centralize process creation in src/process.ts.",
+};
+
+const noImportEqualsShellJs = {
+    selector: "TSImportEqualsDeclaration[moduleReference.type='TSExternalModuleReference'][moduleReference.expression.value='shelljs']",
+    message: "Use src/process.ts with an executable and argument array.",
+};
+
 const noDynamicChildProcess = {
     selector: "ImportExpression[source.value=/^(?:node:)?child_process$/]",
     message: "Centralize process creation in src/process.ts.",
@@ -190,6 +200,8 @@ export default [
                 noNonliteralComputedShellAssignment,
                 noCommonJsChildProcess,
                 noCommonJsShellJs,
+                noImportEqualsChildProcess,
+                noImportEqualsShellJs,
                 noDynamicChildProcess,
                 noDynamicShellJs,
             ],

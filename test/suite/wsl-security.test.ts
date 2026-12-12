@@ -133,6 +133,21 @@ suite('WSL argument security', () => {
         sinon.assert.notCalled(invoke);
     });
 
+    test('keeps hidden entries out of host directory listings', () => {
+        (config.getUseWsl as sinon.SinonStub).returns(false);
+        const directory = nativeFs.mkdtempSync(path.join(os.tmpdir(), 'shell-listing-'));
+        nativeFs.writeFileSync(path.join(directory, '.DS_Store'), 'hidden');
+        nativeFs.writeFileSync(path.join(directory, 'schema.json'), '{}');
+        nativeFs.mkdirSync(path.join(directory, '.metadata'));
+        nativeFs.mkdirSync(path.join(directory, 'v1.30.0'));
+
+        try {
+            assert.deepStrictEqual(shell.ls(directory), ['schema.json', 'v1.30.0']);
+        } finally {
+            nativeFs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
     test('uses literal argv for home, which, cat, and ls helpers', () => {
         const invoke = sandbox.stub(wsl, 'execWslSync').returns({ code: 0, stdout: '/home/user\n', stderr: '' });
         assert.strictEqual(shell.home(), '/home/user');

@@ -95,6 +95,38 @@ suite('Helm v1 compatibility', () => {
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
+
+    test('does not escalate after an exited POSIX process group is gone', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const sandbox = sinon.createSandbox();
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            stdin: new PassThrough(),
+            pid: 424242,
+            exitCode: 0,
+            signalCode: null,
+            kill: sinon.stub().returns(false),
+        });
+        sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
+        const kill = sandbox.stub(process, 'kill');
+        kill.withArgs(-child.pid, 'SIGTERM').throws(Object.assign(new Error('missing process group'), { code: 'ESRCH' }));
+
+        try {
+            const result = executeLegacyShellCommand(['/bin/true'], '', { env: process.env });
+            child.stdout.write(Buffer.alloc(20 * 1024 * 1024 + 1));
+            await clock.tickAsync(5001);
+
+            await assert.rejects(result, /output exceeded/);
+            sinon.assert.calledOnceWithExactly(kill, -child.pid, 'SIGTERM');
+            sinon.assert.notCalled(child.kill);
+        } finally {
+            sandbox.restore();
+        }
+    });
 });
 
 async function waitForProcessExit(pid: number): Promise<void> {

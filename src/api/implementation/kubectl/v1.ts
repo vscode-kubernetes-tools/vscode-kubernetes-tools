@@ -36,7 +36,7 @@ class KubectlV1Impl implements KubectlV1 {
     // TODO: move into core kubectl module
     // And/or convert to invokeBackground API and make portForward a wrapper over that
     async portForward(podName: string, podNamespace: string | undefined, localPort: number, remotePort: number, options: KubectlV1.PortForwardOptions): Promise<vscode.Disposable | undefined> {
-        if (!isValidPodName(podName) || (podNamespace !== undefined && !isSafeNamespace(podNamespace)) ||
+        if (!isValidPodName(podName) || (podNamespace !== undefined && podNamespace !== '' && !isSafeNamespace(podNamespace)) ||
             !isValidPort(localPort) || !isValidPort(remotePort)) {
             return undefined;
         }

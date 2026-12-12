@@ -60,6 +60,17 @@ suite('Kubectl v1 compatibility', () => {
         sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a']);
     });
 
+    test('preserves an empty namespace as omitted', async () => {
+        const child = childProcess();
+        const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
+        const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', '', 9000, 80);
+        child.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n');
+
+        assert.ok(await result);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80']);
+    });
+
     test('terminates a port-forward process that never becomes ready', async () => {
         const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
         const child = childProcess();

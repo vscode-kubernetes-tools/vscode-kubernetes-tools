@@ -278,7 +278,7 @@ function ls(path: string): string[] {
         const output = result.stdout.trim();
         return output ? output.split(/\r?\n/) : [];
     }
-    return nativeFs.readdirSync(path).sort();
+    return nativeFs.readdirSync(path).filter((entry) => !entry.startsWith('.')).sort();
 }
 
 export function shellMessage(er: ExecResult, invocationFailureMessage: string): string {
