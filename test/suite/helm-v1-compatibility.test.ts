@@ -75,23 +75,12 @@ suite('Helm v1 compatibility', () => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'helm-v1-cleanup-'));
         const marker = path.join(directory, 'helper.pid');
         let helperPid: number | undefined;
-        const helper = [
-            'const fs=require("fs");process.on("SIGTERM",()=>{});',
-            'fs.writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);',
-        ].join('');
-        const script = [
-            'const fs=require("fs");const {spawn}=require("child_process");',
-            `const helper=spawn(process.execPath,["-e",${JSON.stringify(helper)},process.argv[1]],{env:process.env,stdio:"ignore"});`,
-            'helper.unref();const emit=()=>fs.existsSync(process.argv[1])?',
-            'process.stdout.write(Buffer.alloc(20*1024*1024+1,120)):setTimeout(emit,10);emit();setInterval(()=>{},1000);',
-        ].join('');
-        const encodedScript = Buffer.from(script).toString('base64');
 
         try {
             await assert.rejects(
                 executeLegacyShellCommand(
                     [process.execPath],
-                    `-e "eval(Buffer.from('${encodedScript}','base64').toString())" ${JSON.stringify(marker)}`,
+                    `${JSON.stringify(require.resolve('./fixtures/legacy-shell-process-tree'))} ${JSON.stringify(marker)}`,
                     { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
                 ),
                 /output exceeded/
