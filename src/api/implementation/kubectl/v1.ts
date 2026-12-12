@@ -37,18 +37,20 @@ class KubectlV1Impl implements KubectlV1 {
     // And/or convert to invokeBackground API and make portForward a wrapper over that
     async portForward(podName: string, podNamespace: string | undefined, localPort: number, remotePort: number, options: KubectlV1.PortForwardOptions): Promise<vscode.Disposable | undefined> {
         if (!isValidPodName(podName) || (podNamespace !== undefined && podNamespace !== '' && !isSafeNamespace(podNamespace)) ||
-            !isValidPort(localPort) || !isValidPort(remotePort)) {
+            !isValidLocalPort(localPort) || !isValidRemotePort(remotePort)) {
             return undefined;
         }
         const nsarg = podNamespace ? ['--namespace', podNamespace] : [];
         const cmd = ['port-forward', podName, `${localPort}:${remotePort}`, ...nsarg];
-        const result = await this.kubectl.spawnCommandArgs(cmd);
+        let reportAuthPrompt: (() => void) | undefined;
+        const authPrompt = new Promise<void>((resolve) => { reportAuthPrompt = resolve; });
+        const result = await this.kubectl.spawnCommandArgs(cmd, () => reportAuthPrompt?.());
         if (result.resultKind !== 'exec-child-process-started') {
             return undefined;
         }
         const pfProcess = result.childProcess;
 
-        const forwarding = await waitForOutput(pfProcess, /Forwarding\s+from\s+127\.0\.0\.1:/);
+        const forwarding = await waitForOutput(pfProcess, /Forwarding\s+from\s+127\.0\.0\.1:/, authPrompt);
 
         if (forwarding === WaitForOutputResult.Success) {
             const onTerminate: (() => (void | boolean))[] = [ () => pfProcess.kill() ];
@@ -75,7 +77,11 @@ class KubectlV1Impl implements KubectlV1 {
     }
 }
 
-function isValidPort(port: number): boolean {
+function isValidLocalPort(port: number): boolean {
+    return Number.isInteger(port) && port >= 0 && port <= 65535;
+}
+
+function isValidRemotePort(port: number): boolean {
     return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
@@ -84,13 +90,17 @@ enum WaitForOutputResult {
     ProcessExited = 2
 }
 
-function waitForOutput(process: ChildProcess, pattern: RegExp): Promise<WaitForOutputResult> {
+const STARTUP_TIMEOUT_MS = 15000;
+const AUTHENTICATION_TIMEOUT_MS = 15 * 60 * 1000;
+
+function waitForOutput(process: ChildProcess, pattern: RegExp, authPrompt: Promise<void>): Promise<WaitForOutputResult> {
     if (process.exitCode !== null || process.signalCode !== null) {
         return Promise.resolve(WaitForOutputResult.ProcessExited);
     }
     return new Promise<WaitForOutputResult>((resolve) => {
         let output = '';
         let settled = false;
+        let timer = startTimeout(STARTUP_TIMEOUT_MS);
         const finish = (result: WaitForOutputResult) => {
             if (settled) {
                 return;
@@ -110,11 +120,21 @@ function waitForOutput(process: ChildProcess, pattern: RegExp): Promise<WaitForO
         };
         const onClose = () => finish(WaitForOutputResult.ProcessExited);
         const onError = () => finish(WaitForOutputResult.ProcessExited);
-        const timer = setTimeout(() => finish(WaitForOutputResult.ProcessExited), 15000);
-        timer.unref();
+        void authPrompt.then(() => {
+            if (!settled) {
+                clearTimeout(timer);
+                timer = startTimeout(AUTHENTICATION_TIMEOUT_MS);
+            }
+        });
         process.stdout?.on('data', onData);
         process.once('close', onClose);
         process.once('error', onError);
+
+        function startTimeout(duration: number): NodeJS.Timeout {
+            const timeout = setTimeout(() => finish(WaitForOutputResult.ProcessExited), duration);
+            timeout.unref();
+            return timeout;
+        }
     });
 }
 

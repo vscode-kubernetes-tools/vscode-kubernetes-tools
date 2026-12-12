@@ -292,7 +292,7 @@ export interface RunningProcess {
     terminate(): void;
 }
 
-export async function invokeBackgroundArgs(context: Context, args: readonly string[], signal?: AbortSignal): Promise<ArgsBackgroundExecResult> {
+export async function invokeBackgroundArgs(context: Context, args: readonly string[], signal?: AbortSignal, onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult> {
     const command = renderArgsForDisplay(args);
     try {
         if (signal?.aborted) {
@@ -313,7 +313,7 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
             childProcess = spawnCommand(resolution.invocation);
             break;
         }
-        monitorForAuthPrompt(childProcess);
+        monitorForAuthPrompt(childProcess, onAuthPrompt);
         return await new Promise<ArgsBackgroundExecResult>((resolve) => {
             let spawned = false;
             let aborted = false;

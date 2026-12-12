@@ -140,7 +140,7 @@ const AUTH_PROMPT_PATTERN = /https:\/\/(?:[a-z0-9-]+\.)?microsoft(?:online)?\.co
 
 let authNotificationShown = false;
 
-export function monitorForAuthPrompt(proc: ChildProcess): void {
+export function monitorForAuthPrompt(proc: ChildProcess, onAuthPrompt?: () => void): void {
     if (!proc.stderr) {
         return;
     }
@@ -148,11 +148,16 @@ export function monitorForAuthPrompt(proc: ChildProcess): void {
     let authPromptDetected = false;
     let stderrBuffer = '';
     const inspect = (text: string) => {
-        if (AUTH_PROMPT_PATTERN.test(text) && !authNotificationShown && !authPromptDetected) {
+        const matchIndex = text.search(AUTH_PROMPT_PATTERN);
+        if (matchIndex < 0 || authPromptDetected) {
+            return;
+        }
+        authPromptDetected = true;
+        onAuthPrompt?.();
+        const start = Math.max(0, matchIndex - 1024);
+        kubeChannel.showOutput(text.slice(start, start + 4096), 'Authentication Required');
+        if (!authNotificationShown) {
             authNotificationShown = true;
-            authPromptDetected = true;
-            const start = Math.max(0, text.search(AUTH_PROMPT_PATTERN) - 1024);
-            kubeChannel.showOutput(text.slice(start, start + 4096), 'Authentication Required');
             vscode.window.showWarningMessage('Authentication required. See Kubernetes output for instructions.');
             setTimeout(() => { authNotificationShown = false; }, 1000);
         }

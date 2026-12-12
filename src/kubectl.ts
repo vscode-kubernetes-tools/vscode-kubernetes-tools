@@ -25,7 +25,7 @@ export interface Kubectl {
     // silent (unless you explicitly ask it to be shouty)
     ensurePresent(options: EnsurePresentOptions): Promise<boolean>;
     invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult>;
-    spawnCommandArgs(args: readonly string[]): Promise<ArgsBackgroundExecResult>;
+    spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult>;
 
     // transiently shouty
     invokeCommandArgsWithFeedback(args: readonly string[], uiOptions: string | LongRunningUIOptions): Promise<ExecResult>;
@@ -228,8 +228,8 @@ class KubectlImpl implements Kubectl {
         return await invokeForResultArgs(this.context, args, stdin);
     }
 
-    async spawnCommandArgs(args: readonly string[]): Promise<ArgsBackgroundExecResult> {
-        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal);
+    async spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult> {
+        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal, onAuthPrompt);
         if (result.resultKind === 'exec-child-process-started') {
             const child = result.childProcess;
             if (this.backgroundCancellation.signal.aborted) {
