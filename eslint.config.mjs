@@ -2,7 +2,9 @@ import globals from "globals";
 import tsParser from "@typescript-eslint/parser";
 import tsPlugin from "@typescript-eslint/eslint-plugin";
 import { getPropertyName, getStaticValue } from "@eslint-community/eslint-utils";
+import { fileURLToPath } from "node:url";
 
+const configRoot = fileURLToPath(new URL(".", import.meta.url));
 const shellOptionMessage = "Set process shell options to the literal false value or omit them; pass executable arguments separately.";
 
 const commandGuardrails = {
@@ -188,6 +190,7 @@ export default [
             parserOptions: {
                 project: "tsconfig.json",
                 sourceType: "module",
+                tsconfigRootDir: configRoot,
             },
         },
         plugins: {

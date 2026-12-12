@@ -78,13 +78,13 @@ suite('ESLint command guardrails', () => {
 
     test('rejects boolean shell option aliases', () => {
         for (const messages of unsafeTypeScriptResults) {
-            assert.ok(messages.some((message) => message.ruleId === 'command-guardrails/no-unverified-shell-option'));
+            assert.ok(messages.some((message) => message.ruleId === 'command-guardrails/no-unverified-shell-option'), JSON.stringify(messages));
         }
     });
 
     test('allows verified Shell service fields and literal false', () => {
-        assert.ok(!safeTypeScriptMessages.some((message) => message.ruleId === 'command-guardrails/no-unverified-shell-option'));
-        assert.ok(!safeTypeScriptMessages.some((message) => message.fatal));
+        assert.ok(!safeTypeScriptMessages.some((message) => message.ruleId === 'command-guardrails/no-unverified-shell-option'), JSON.stringify(safeTypeScriptMessages));
+        assert.ok(!safeTypeScriptMessages.some((message) => message.fatal), JSON.stringify(safeTypeScriptMessages));
     });
 
     test('rejects JavaScript shell aliases', () => {
