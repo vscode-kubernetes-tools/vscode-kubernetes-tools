@@ -21,7 +21,7 @@ suite('Helm v1 compatibility', () => {
         const result = await executeLegacyShellCommand([process.execPath], `-p 1+1 && ${JSON.stringify(process.execPath)} -p 2+2`, {
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
         });
-        assert.deepStrictEqual(result, { code: 0, stdout: `2${os.EOL}4${os.EOL}`, stderr: '' });
+        assert.deepStrictEqual(result, { code: 0, stdout: '2\n4\n', stderr: '' });
     });
 
     test('preserves a validated launcher alias as argv0', async () => {
