@@ -2,6 +2,7 @@ import { ExecResult } from '../../binutilplusplus';
 import { Kubectl } from '../../kubectl';
 import { LongRunningUIOptions } from '../../host';
 import { executeCommand } from '../../process';
+import { getWindowsSystemExecutable } from '../../wsl';
 
 type FileCommand = 'create' | 'apply' | 'delete';
 
@@ -19,8 +20,12 @@ export async function hostPathToWsl(filePath: string, execute: CommandExecutor =
     if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(filePath)) {
         return filePath;
     }
+    const executable = getWindowsSystemExecutable('wsl.exe', process.env);
+    if (!executable) {
+        throw new Error('Unable to find the Windows system WSL executable.');
+    }
     const result = await execute({
-        executable: 'wsl.exe',
+        executable,
         args: wslPathArgs(filePath),
     });
     if (result.code !== 0 || !result.stdout.trim()) {

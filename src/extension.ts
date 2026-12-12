@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
 import { fs } from './fs';
-import { execFileSync } from 'child_process';
+import { execWslSync } from './wsl';
 
 // External dependencies
 import * as yaml from 'js-yaml';
@@ -2257,9 +2257,8 @@ async function validateKubeconfigPath() {
         } else {
         // on WSL, shell out to test if the file exists
             try {
-                execFileSync('wsl.exe', ['--exec', 'test', '-e', path], { stdio: 'ignore' });
-                exists = true;
-            } catch {
+                exists = execWslSync(['test', '-e', path]).code === 0;
+            } catch (_err) {
                 exists = false;
             }
         }

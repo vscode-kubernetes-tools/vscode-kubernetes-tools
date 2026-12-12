@@ -1,0 +1,85 @@
+import * as assert from 'assert';
+import * as sinon from 'sinon';
+import * as vscode from 'vscode';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
+import { impl } from '../../src/api/implementation/kubectl/v1';
+import { KubectlV1 } from '../../src/api/contract/kubectl/v1';
+import type { Kubectl } from '../../src/kubectl';
+import type { PortForwardStatusBarManager } from '../../src/components/kubectl/port-forward-ui';
+
+suite('Kubectl v1 compatibility', () => {
+    let sandbox: sinon.SinonSandbox;
+
+    setup(() => {
+        sandbox = sinon.createSandbox();
+        sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+    });
+
+    teardown(() => sandbox.restore());
+
+    test('preserves the public command-string contract through the isolated adapter', async () => {
+        const command = `-p 1+1 | ${JSON.stringify(process.execPath)} -e "process.stdin.pipe(process.stdout)"`;
+        const resolveLegacyCommand = sinon.stub().resolves({ prefix: [process.execPath], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+        const kubectl = { resolveLegacyCommand } as unknown as Kubectl;
+        const api = impl(kubectl, {} as PortForwardStatusBarManager);
+
+        const result = await api.invokeCommand(command);
+
+        sinon.assert.calledOnce(resolveLegacyCommand);
+        assert.strictEqual(result?.code, 0);
+        assert.strictEqual(result?.stdout.trim(), '2');
+        assert.strictEqual(result?.stderr, '');
+    });
+
+    test('rejects hostile port-forward values before process launch', async () => {
+        const spawnCommandArgs = sinon.stub();
+        const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+
+        for (const [pod, namespace, local, remote] of [
+            ['pod;$(marker)', 'default', 9000, 80],
+            ['pod', 'bad namespace', 9000, 80],
+            ['pod', 'default', 0, 80],
+            ['pod', 'default', 9000, 65536],
+        ] as const) {
+            assert.strictEqual(await (api as KubectlV1).portForward(pod, namespace, local, remote), undefined);
+        }
+
+        sinon.assert.notCalled(spawnCommandArgs);
+    });
+
+    test('passes valid port-forward values as exact arguments', async () => {
+        const child = childProcess();
+        const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
+        const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'team-a', 9000, 80);
+        child.stdout.write('Forwarding from 127.0.');
+        child.stdout.write('0.1:9000 -> 80\n');
+
+        assert.ok(await result);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a']);
+    });
+
+    test('terminates a port-forward process that never becomes ready', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = childProcess();
+        child.kill.callsFake(() => { child.emit('close', null); return true; });
+        const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
+        const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'team-a', 9000, 80);
+
+        await clock.tickAsync(15001);
+
+        assert.strictEqual(await result, undefined);
+        sinon.assert.calledOnce(child.kill);
+    });
+});
+
+function childProcess() {
+    return Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        kill: sinon.stub().returns(true),
+        exitCode: null,
+        signalCode: null,
+    });
+}

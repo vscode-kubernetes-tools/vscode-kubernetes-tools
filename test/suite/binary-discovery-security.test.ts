@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as sinon from 'sinon';
 import * as config from '../../src/components/config/config';
 import { checkForBinary, findBinaryPath, wslBinaryPathExists } from '../../src/binutil';
-import { Context, findBinary, invokeForResult, invokeForResultArgs } from '../../src/binutilplusplus';
+import { Context, findBinary, invokeForResultArgs } from '../../src/binutilplusplus';
 import * as processApi from '../../src/process';
 import type { FS } from '../../src/fs';
 import type { Host } from '../../src/host';
@@ -63,10 +63,6 @@ suite('Binary discovery security', () => {
                 env: { PATH: fixture.bin },
             }, undefined, sinon.match.func);
 
-            const legacyExec = sandbox.stub().resolves({ code: 0, stdout: 'legacy', stderr: '' });
-            const legacyContext = { ...context, shell: { ...shell, exec: legacyExec } as unknown as Shell };
-            await invokeForResult(legacyContext, 'version', undefined);
-            sinon.assert.calledOnceWithExactly(legacyExec, 'kubectl version', undefined);
         } finally {
             fixture.remove();
         }

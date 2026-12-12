@@ -1,24 +1,91 @@
 import * as assert from 'assert';
-import * as sinon from 'sinon';
-import * as helmExec from '../../src/helm.exec';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { apiVersion } from '../../src/api/implementation/helm/versions';
 import { HelmV1 } from '../../src/api/contract/helm/v1';
+import { executeLegacyShellCommand } from '../../src/api/implementation/legacy-shell';
 
 suite('Helm v1 compatibility', () => {
     test('preserves the public command-string contract', async () => {
-        const command = 'template "chart path" | external-consumer-pipeline';
-        const result = { code: 0, stdout: 'rendered', stderr: 'warning' };
-        const helmExecAsync = sinon.stub(helmExec, 'helmExecAsync').resolves(result);
+        const api = apiVersion('v1');
+        assert.strictEqual(api.available, true);
+        assert.strictEqual(typeof (api.api as HelmV1).invokeCommand, 'function');
+    });
+
+    test('bounds and returns output from the isolated compatibility shell', async () => {
+        const result = await executeLegacyShellCommand([process.execPath], `-p 1+1 && ${JSON.stringify(process.execPath)} -p 2+2`, {
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        });
+        assert.deepStrictEqual(result, { code: 0, stdout: `2${os.EOL}4${os.EOL}`, stderr: '' });
+    });
+
+    test('preserves a validated launcher alias as argv0', async () => {
+        const result = await executeLegacyShellCommand([process.execPath, '-p', 'process.argv0'], '', {
+            argv0: 'validated-helm-alias',
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        });
+
+        assert.strictEqual(result.code, 0);
+        assert.strictEqual(result.stdout.trim(), 'validated-helm-alias');
+    });
+
+    test('escalates cleanup after the shell exits with a resistant descendant', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        this.timeout(15000);
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'helm-v1-cleanup-'));
+        const marker = path.join(directory, 'helper.pid');
+        let helperPid: number | undefined;
+        const helper = [
+            'const fs=require("fs");process.on("SIGTERM",()=>{});',
+            'fs.writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);',
+        ].join('');
+        const script = [
+            'const fs=require("fs");const {spawn}=require("child_process");',
+            `const helper=spawn(process.execPath,["-e",${JSON.stringify(helper)},process.argv[1]],{env:process.env,stdio:"ignore"});`,
+            'helper.unref();const emit=()=>fs.existsSync(process.argv[1])?',
+            'process.stdout.write(Buffer.alloc(20*1024*1024+1,120)):setTimeout(emit,10);emit();setInterval(()=>{},1000);',
+        ].join('');
+        const encodedScript = Buffer.from(script).toString('base64');
 
         try {
-            const api = apiVersion('v1');
-            assert.strictEqual(api.available, true);
-            const actual = await (api.api as HelmV1).invokeCommand(command);
-
-            assert.strictEqual(actual, result);
-            sinon.assert.calledOnceWithExactly(helmExecAsync, command);
+            await assert.rejects(
+                executeLegacyShellCommand(
+                    [process.execPath],
+                    `-e "eval(Buffer.from('${encodedScript}','base64').toString())" ${JSON.stringify(marker)}`,
+                    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
+                ),
+                /output exceeded/
+            );
+            helperPid = Number(fs.readFileSync(marker, 'utf8'));
+            assert.ok(Number.isInteger(helperPid) && helperPid > 0);
+            await waitForProcessExit(helperPid);
         } finally {
-            helmExecAsync.restore();
+            if (helperPid && isProcessRunning(helperPid)) {
+                process.kill(helperPid, 'SIGKILL');
+            }
+            fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 });
+
+async function waitForProcessExit(pid: number): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (isProcessRunning(pid)) {
+        if (Date.now() >= deadline) {
+            throw new Error(`Timed out waiting for legacy helper process ${pid} to exit.`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+}
+
+function isProcessRunning(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+}

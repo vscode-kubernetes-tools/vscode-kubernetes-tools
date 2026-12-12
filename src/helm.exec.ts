@@ -4,7 +4,7 @@ import * as querystring from 'querystring';
 import * as tmp from 'tmp';
 import * as vscode from 'vscode';
 import * as YAML from 'yamljs';
-import { Context, ExecResult, ExternalBinary, invokeForResult } from './binutilplusplus';
+import { ExecResult, ExternalBinary } from './binutilplusplus';
 import {
     helmChartQuery,
     helmDryRunArgs,
@@ -30,6 +30,7 @@ import {
     helmPathForExecution,
     helmRepositoryCommandCwd,
     resolveHelmExecutableForExecution,
+    windowsSystemExecutable,
 } from './components/helm/executable';
 import { NODE_TYPES } from './components/clusterexplorer/explorer';
 import { ClusterExplorerNode } from './components/clusterexplorer/node';
@@ -51,6 +52,7 @@ import { helm as logger } from './logger';
 import { parseLineOutput } from './outputUtils';
 import { renderArgsForDisplay } from './process';
 import { ExecCallback, monitorForAuthPrompt, shell as sh, ShellResult } from './shell';
+import type { LegacyShellOptions } from './api/implementation/legacy-shell';
 import { openHelmGeneratedValuesFile, preview } from './utils/preview';
 import * as fs from './wsl-fs';
 
@@ -986,61 +988,12 @@ async function resolveHelmForArgs(mode: EnsureMode): Promise<HelmExecutable | un
     return undefined;
 }
 
-export function helmExec(args: string, fn: ExecCallback) {
-    if (!ensureHelm(EnsureMode.Alert)) {
-        return;
-    }
-    const configuredBin: string | undefined = getToolPath(host, sh, 'helm');
-    const bin = configuredBin ? `"${configuredBin}"` : "helm";
-    const cmd = `${bin} ${args}`;
-    const promise = sh.exec(cmd);
-    promise.then((res: ShellResult | undefined) => {
-        if (res) {
-            fn(res.code, res.stdout, res.stderr);
-        } else {
-            console.log('exec failed: unable to run Helm');
-        }
-    }, (err) => {
-        console.log(`exec failed! (${err})`);
-    });
-}
-
-export async function helmExecAsync(args: string): Promise<ShellResult | undefined> {
-    // TODO: deduplicate with helmExec
-    if (!ensureHelm(EnsureMode.Alert)) {
-        return { code: -1, stdout: "", stderr: "" };
-    }
-    const configuredBin: string | undefined = getToolPath(host, sh, 'helm');
-    const bin = configuredBin ? `"${configuredBin}"` : "helm";
-    const cmd = `${bin} ${args}`;
-    return await sh.exec(cmd);
-}
-
 const HELM_BINARY: ExternalBinary = {
     binBaseName: 'helm',
     configKeyName: 'helm',
     displayName: 'Helm',
     offersInstall: true,
 };
-
-const HELM_CONTEXT: Context = {
-    host: host,
-    fs: shellfs,
-    shell: sh,
-    pathfinder: undefined,
-    binary: HELM_BINARY,
-    status: undefined,
-};
-
-export async function helmInvokeCommand(command: string): Promise<ExecResult> {
-    return await invokeForResult(HELM_CONTEXT, command, undefined);
-}
-
-export async function helmInvokeCommandWithFeedback(command: string, uiOptions: string | LongRunningUIOptions): Promise<ExecResult> {
-    return await HELM_CONTEXT.host.longRunning(uiOptions, () =>
-        invokeForResult(HELM_CONTEXT, command, undefined)
-    );
-}
 
 export async function helmInvokeCommandArgsWithFeedback(args: readonly string[], uiOptions: string | LongRunningUIOptions): Promise<ExecResult> {
     return await host.longRunning(uiOptions, async () => {
@@ -1157,18 +1110,23 @@ export async function ensureHelmForArgs(mode: EnsureMode): Promise<boolean> {
     return !!await resolveHelmForArgs(mode);
 }
 
-export function ensureHelm(mode: EnsureMode) {
-    const configuredBin: string | undefined = getToolPath(host, sh, 'helm');
-    if (configuredBin) {
-        if (fs.existsSync(configuredBin)) {
-            return true;
+export async function legacyHelmCommand(mode: EnsureMode): Promise<{ readonly prefix: readonly string[]; readonly options: LegacyShellOptions } | undefined> {
+    const executable = await resolveHelmForArgs(mode);
+    if (!executable) {
+        return undefined;
+    }
+    const options = sh.execOpts();
+    let prefix: readonly string[];
+    if (getUseWsl()) {
+        const wsl = windowsSystemExecutable('wsl.exe', options.env || process.env);
+        if (!wsl) {
+            return undefined;
         }
-        return handleHelmNotFoundError(mode, `${configuredBin} does not exist!`);
+        prefix = [wsl, '--exec', executable.path, ...(executable.argsPrefix || [])];
+    } else {
+        prefix = [executable.path, ...(executable.argsPrefix || [])];
     }
-    if (sh.which("helm")) {
-        return true;
-    }
-    return handleHelmNotFoundError(mode, 'Could not find Helm binary.')
+    return { prefix, options: { cwd: options.cwd, env: options.env, argv0: executable.argv0 } };
 }
 
 // Displays error message with option to install dependencies or disable Helm checks.

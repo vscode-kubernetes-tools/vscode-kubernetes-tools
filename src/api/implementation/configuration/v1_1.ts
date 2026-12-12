@@ -1,4 +1,3 @@
-/* eslint-disable camelcase */
 import { getKubeconfigPath } from '../../../components/kubectl/kubeconfig';
 import { Event, EventEmitter } from 'vscode';
 import { ActiveValueTracker } from "../../../components/contextmanager/active-value-tracker";

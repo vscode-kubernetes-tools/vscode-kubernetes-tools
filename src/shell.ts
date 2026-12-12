@@ -1,11 +1,11 @@
 'use strict';
 
 import * as vscode from 'vscode';
-import * as shelljs from 'shelljs';
+import * as nativeFs from 'fs';
 import * as path from 'path';
 import { getToolPath, getUseWsl } from './components/config/config';
 import { host } from './host';
-import { ChildProcess } from 'child_process';
+import type { ChildProcess } from './process';
 import { getKubeconfigPath } from './components/kubectl/kubeconfig';
 import { ExecResult } from './binutilplusplus';
 import { execWslSync, normalizeWslPath } from './wsl';
@@ -18,7 +18,7 @@ export enum Platform {
     Unsupported,  // shouldn't happen!
 }
 
-export interface ExecCallback extends shelljs.ExecCallback {}
+export type ExecCallback = (code: number, stdout: string, stderr: string) => void;
 
 export interface Shell {
     isWindows(): boolean;
@@ -28,10 +28,6 @@ export interface Shell {
     combinePath(basePath: string, relativePath: string): string;
     fileUri(filePath: string): vscode.Uri;
     execOpts(): any;
-    exec(cmd: string, stdin?: string): Promise<ShellResult | undefined>;
-    execStreaming(cmd: string, callback: ((proc: ChildProcess) => void) | undefined): Promise<ShellResult | undefined>;
-    execCore(cmd: string, opts: any, callback?: (proc: ChildProcess) => void, stdin?: string): Promise<ShellResult>;
-    unquotedPath(path: string): string;
     which(bin: string): string | null;
     cat(path: string): string;
     ls(path: string): string[];
@@ -45,10 +41,6 @@ export const shell: Shell = {
     combinePath : combinePath,
     fileUri : fileUri,
     execOpts : execOpts,
-    exec : exec,
-    execStreaming: execStreaming,
-    execCore : execCore,
-    unquotedPath : unquotedPath,
     which: which,
     cat: cat,
     ls: ls,
@@ -61,8 +53,6 @@ export interface ShellResult {
     readonly stdout: string;
     readonly stderr: string;
 }
-
-export type ShellHandler = (code: number, stdout: string, stderr: string) => void;
 
 function isWindows(): boolean {
     return (process.platform === WINDOWS) && !getUseWsl();
@@ -143,42 +133,6 @@ function execOpts(): any {
     return opts;
 }
 
-async function exec(cmd: string, stdin?: string): Promise<ShellResult | undefined> {
-    try {
-        return await execCore(cmd, execOpts(), null, stdin);
-    } catch (ex) {
-        vscode.window.showErrorMessage(String(ex));
-        return undefined;
-    }
-}
-
-async function execStreaming(cmd: string, callback: (proc: ChildProcess) => void): Promise<ShellResult | undefined> {
-    try {
-        return await execCore(cmd, execOpts(), callback);
-    } catch (ex) {
-        vscode.window.showErrorMessage(String(ex));
-        return undefined;
-    }
-}
-
-function execCore(cmd: string, opts: any, callback?: ((proc: ChildProcess) => void) | null, stdin?: string): Promise<ShellResult> {
-    return new Promise<ShellResult>((resolve) => {
-        if (getUseWsl()) {
-            cmd = 'wsl ' + cmd;
-        }
-        opts['silent'] = true;
-        const proc = shelljs.exec(cmd, opts, (code, stdout, stderr) => resolve({code : code, stdout : stdout, stderr : stderr}));
-        if (stdin) {
-            proc.stdin?.end(stdin);
-        }
-        if (callback) {
-            callback(proc);
-        }
-        // Monitor stderr for authentication prompts (Azure AD device login)
-        monitorForAuthPrompt(proc);
-    });
-}
-
 // Pattern to detect Azure AD device login prompts (covers multiple URL variants)
 // Known URLs: microsoft.com/devicelogin, login.microsoft.com/device, login.microsoftonline.com/.../oauth2/deviceauth
 // Requires https:// prefix to avoid matching substrings in unrelated URLs
@@ -229,13 +183,6 @@ export function monitorForAuthPrompt(proc: ChildProcess): void {
     });
 }
 
-function unquotedPath(path: string): string {
-    if (isWindows() && path && path.length > 1 && path.startsWith('"') && path.endsWith('"')) {
-        return path.substring(1, path.length - 1);
-    }
-    return path;
-}
-
 export function shellEnvironment(baseEnvironment: any): any {
     const env = Object.assign({}, baseEnvironment);
     const pathVariable = pathVariableName(env);
@@ -277,7 +224,38 @@ function which(bin: string): string | null {
         }
         return result.stdout;
     }
-    return shelljs.which(bin);
+    const environment = process.env;
+    const windows = isWindows();
+    const pathKey = windows ? Object.keys(environment).find((key) => key.toLowerCase() === 'path') : 'PATH';
+    const pathValue = pathKey ? environment[pathKey] : undefined;
+    if (!pathValue) {
+        return null;
+    }
+    const pathApi = windows ? path.win32 : path;
+    const pathExtKey = windows ? Object.keys(environment).find((key) => key.toLowerCase() === 'pathext') : undefined;
+    const pathExt = pathExtKey ? environment[pathExtKey] : undefined;
+    const extensions = windows && !path.extname(bin) ? (pathExt || '.COM;.EXE;.BAT;.CMD').split(';') : [''];
+    for (const rawEntry of pathValue.split(windows ? ';' : path.delimiter)) {
+        const entry = windows && rawEntry.startsWith('"') && rawEntry.endsWith('"') ? rawEntry.slice(1, -1) : rawEntry;
+        if (!entry || !pathApi.isAbsolute(entry)) {
+            continue;
+        }
+        for (const extension of extensions) {
+            const candidate = pathApi.join(entry, `${bin}${extension.toLowerCase()}`);
+            try {
+                if (!nativeFs.statSync(candidate).isFile()) {
+                    continue;
+                }
+                if (!windows) {
+                    nativeFs.accessSync(candidate, nativeFs.constants.X_OK);
+                }
+                return candidate;
+            } catch (_err) {
+                // Continue to the next PATH candidate.
+            }
+        }
+    }
+    return null;
 }
 
 function cat(path: string): string {
@@ -288,7 +266,7 @@ function cat(path: string): string {
         }
         return result.stdout;
     }
-    return shelljs.cat(path);
+    return nativeFs.readFileSync(path, 'utf8');
 }
 
 function ls(path: string): string[] {
@@ -297,9 +275,10 @@ function ls(path: string): string[] {
         if (result.code !== 0) {
             throw new Error(result.stderr);
         }
-        return result.stdout.trim().split('\n');
+        const output = result.stdout.trim();
+        return output ? output.split(/\r?\n/) : [];
     }
-    return shelljs.ls(path);
+    return nativeFs.readdirSync(path).sort();
 }
 
 export function shellMessage(er: ExecResult, invocationFailureMessage: string): string {

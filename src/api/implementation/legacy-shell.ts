@@ -1,0 +1,218 @@
+'use strict';
+
+import { spawn } from 'child_process';
+import type { ChildProcess, SpawnOptions } from 'child_process';
+import * as path from 'path';
+import type { ShellResult } from '../../shell';
+
+const MAX_BUFFER_BYTES = 20 * 1024 * 1024;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+export interface LegacyShellOptions {
+    readonly cwd?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly stdin?: string;
+    readonly argv0?: string;
+    readonly onSpawn?: (process: ChildProcess) => void;
+}
+
+// The released Helm and kubectl v1 APIs accept shell command strings. Keep that
+// compatibility boundary isolated here; extension-owned execution must use argv.
+export function executeLegacyShellCommand(prefix: readonly string[], command: string, options: LegacyShellOptions): Promise<ShellResult> {
+    return new Promise<ShellResult>((resolve, reject) => {
+        const shell = legacyShellInvocation(prefix, command, options.env || process.env, options.argv0);
+        const spawnOptions: SpawnOptions = {
+            cwd: options.cwd,
+            env: shell.env,
+            detached: process.platform !== 'win32',
+            shell: false,
+            windowsHide: true,
+        };
+        const child = spawn(shell.executable, shell.args, spawnOptions);
+        const stdout: Buffer[] = [];
+        const stderr: Buffer[] = [];
+        let outputBytes = 0;
+        let settled = false;
+        let failure: Error | undefined;
+        let cleanupTimer: NodeJS.Timeout | undefined;
+        let cancelTreeEscalation: (() => void) | undefined;
+
+        const fail = (error: Error) => {
+            if (settled || failure) {
+                return;
+            }
+            failure = error;
+            cancelTreeEscalation = terminateProcessTree(child, shell.env);
+            cleanupTimer ??= setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    reject(error);
+                }
+            }, 5000);
+            cleanupTimer.unref();
+        };
+        const collect = (target: Buffer[], data: Buffer | string) => {
+            const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+            outputBytes += chunk.length;
+            if (outputBytes > MAX_BUFFER_BYTES) {
+                fail(new Error(`Legacy command output exceeded the ${MAX_BUFFER_BYTES} byte limit.`));
+                return;
+            }
+            target.push(chunk);
+        };
+
+        child.stdout?.on('data', (data) => collect(stdout, data));
+        child.stderr?.on('data', (data) => collect(stderr, data));
+        child.stdin?.on('error', (error: NodeJS.ErrnoException) => {
+            if (error.code !== 'EPIPE') {
+                fail(error);
+            }
+        });
+        child.once('error', fail);
+        child.once('close', (code) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            if (cleanupTimer) {
+                clearTimeout(cleanupTimer);
+            }
+            if (!failure || !child.pid || !processGroupExists(child.pid)) {
+                cancelTreeEscalation?.();
+            }
+            if (failure) {
+                reject(failure);
+                return;
+            }
+            resolve({
+                code: code === null ? -1 : code,
+                stdout: Buffer.concat(stdout).toString('utf8'),
+                stderr: Buffer.concat(stderr).toString('utf8'),
+            });
+        });
+
+        options.onSpawn?.(child);
+        if (options.stdin !== undefined) {
+            child.stdin?.end(options.stdin);
+        } else {
+            child.stdin?.end();
+        }
+    });
+}
+
+function terminateProcessTree(child: ChildProcess, environment: NodeJS.ProcessEnv): () => void {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+        return () => {};
+    }
+    if (process.platform === 'win32') {
+        const key = Object.keys(environment).find((name) => name.toLowerCase() === 'systemroot') ||
+            Object.keys(environment).find((name) => name.toLowerCase() === 'windir');
+        const systemRoot = key ? environment[key] : undefined;
+        if (systemRoot && path.win32.isAbsolute(systemRoot)) {
+            const terminator = spawn(path.win32.join(systemRoot, 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/t', '/f'], {
+                env: environment,
+                shell: false,
+                stdio: 'ignore',
+                windowsHide: true,
+            });
+            terminator.once('error', () => child.kill());
+            terminator.once('close', (code) => {
+                if (code !== 0 && child.exitCode === null && child.signalCode === null) {
+                    child.kill();
+                }
+            });
+            return () => {};
+        }
+        child.kill();
+        return () => {};
+    }
+    try {
+        process.kill(-child.pid, 'SIGTERM');
+    } catch (_err) {
+        child.kill();
+    }
+    const timer = setTimeout(() => {
+        try {
+            process.kill(-child.pid!, 'SIGKILL');
+        } catch (_err) {
+            // The process group already exited.
+        }
+    }, 2000);
+    timer.unref();
+    return () => clearTimeout(timer);
+}
+
+function legacyShellInvocation(prefix: readonly string[], command: string, environment: NodeJS.ProcessEnv, argv0?: string): { readonly executable: string; readonly args: string[]; readonly env: NodeJS.ProcessEnv } {
+    if (prefix.length === 0 || prefix.some((value) => CONTROL_CHARACTERS.test(value))) {
+        throw new Error('Legacy command launcher is invalid.');
+    }
+    let commandPrefix = prefix;
+    let env = environment;
+    if (argv0 && argv0 !== prefix[0]) {
+        if (CONTROL_CHARACTERS.test(argv0)) {
+            throw new Error('Legacy command launcher is invalid.');
+        }
+        commandPrefix = [
+            process.execPath,
+            '-e',
+            LEGACY_ARGV0_LAUNCHER,
+            prefix[0],
+            argv0,
+            environment.ELECTRON_RUN_AS_NODE === undefined ? '0' : '1',
+            environment.ELECTRON_RUN_AS_NODE || '',
+            ...prefix.slice(1),
+        ];
+        env = { ...environment, ELECTRON_RUN_AS_NODE: '1' };
+    }
+    if (process.platform !== 'win32') {
+        return {
+            executable: '/bin/sh',
+            args: ['-c', `"$@" ${command}`, 'vscode-kubernetes-v1', ...commandPrefix],
+            env,
+        };
+    }
+
+    if (commandPrefix.some((value) => value.includes('"') || value.includes('%'))) {
+        throw new Error('Legacy command launcher contains a character unsupported by cmd.exe.');
+    }
+    const systemRootKey = Object.keys(environment).find((key) => key.toLowerCase() === 'systemroot') ||
+        Object.keys(environment).find((key) => key.toLowerCase() === 'windir');
+    const systemRoot = systemRootKey ? environment[systemRootKey] : undefined;
+    if (!systemRoot || !path.win32.isAbsolute(systemRoot)) {
+        throw new Error('Unable to find the Windows system command interpreter.');
+    }
+    env = { ...env };
+    const renderedPrefix = commandPrefix.map((value, index) => {
+        const key = `VSCODE_KUBERNETES_V1_ARG_${index}`;
+        env[key] = value;
+        return `"%${key}%"`;
+    }).join(' ');
+    return {
+        executable: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
+        args: ['/d', '/v:off', '/s', '/c', `${renderedPrefix} ${command}`],
+        env,
+    };
+}
+
+function processGroupExists(pid: number): boolean {
+    if (process.platform === 'win32') {
+        return false;
+    }
+    try {
+        process.kill(-pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+}
+
+const LEGACY_ARGV0_LAUNCHER = [
+    'const {spawnSync}=require(\'child_process\');',
+    'const [target,argv0,definedFlag,original,...args]=process.argv.slice(1);',
+    'const env={...process.env};const defined=definedFlag===\'1\';',
+    'if(defined)env.ELECTRON_RUN_AS_NODE=original;else delete env.ELECTRON_RUN_AS_NODE;',
+    'const result=spawnSync(target,args,{argv0,env,stdio:\'inherit\',shell:false,windowsHide:true});',
+    'if(result.error){console.error(result.error.message);process.exitCode=127;}',
+    'else if(result.signal)process.kill(process.pid,result.signal);',
+    'else process.exitCode=result.status??1;',
+].join('');

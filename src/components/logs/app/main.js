@@ -37,7 +37,6 @@ window.addEventListener('message', (event) => {
 
             const select = createElement('vscode-single-select');
             select.setAttribute('id', 'containers-select');
-            // eslint-disable-next-line @typescript-eslint/prefer-for-of
             for (let i = 0; i < containers.length; i += 1) {
                 const option = createElement('vscode-option', containers[i].name,
                     (containers[i].initContainer ? containers[i].name + ' (init)' : containers[i].name));
@@ -545,7 +544,6 @@ function beautifyLines(contentLines) {
     }
 
     const heightDiv = getDefaultDivHeightValue();
-    // eslint-disable-next-line prefer-const
     for (let [key, value] of Object.entries(contentLines)) {
         if (!value) {
             continue;

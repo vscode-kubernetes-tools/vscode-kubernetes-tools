@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as browser from "../components/platform/browser";
 import * as path from "path";
 import * as portfinder from "portfinder";
-import { ChildProcess } from "child_process";
+import type { ChildProcess } from "../process";
 
 import { IDebugProvider, PortInfo } from "./debugProvider";
 import { ProcessInfo, getProcesses } from "./debugUtils";

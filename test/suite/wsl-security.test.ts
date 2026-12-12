@@ -27,7 +27,14 @@ suite('WSL argument security', () => {
         try {
             assert.deepStrictEqual(wsl.execWslSync(args), { code: 0, stdout: 'out', stderr: 'warning' });
             sinon.assert.calledOnceWithExactly(spawn, 'C:\\Windows\\System32\\wsl.exe', ['--exec', ...args], {
-                encoding: 'utf8', shell: false, windowsHide: true, maxBuffer: 20 * 1024 * 1024,
+                argv0: undefined,
+                cwd: undefined,
+                env: undefined,
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                maxBuffer: 20 * 1024 * 1024,
+                stdio: 'pipe',
             });
             assert.strictEqual(args[0], 'cat');
         } finally {
