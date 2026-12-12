@@ -43,9 +43,10 @@ suite('Helm v1 compatibility', () => {
         const environment = { ...process.env };
         delete environment.ELECTRON_RUN_AS_NODE;
         const expression = `process.env.ELECTRON_RUN_AS_NODE || 'unset'`;
+        const suffixExecutable = process.platform === 'win32' ? `"${node}"` : JSON.stringify(node);
         const result = await executeLegacyShellCommand(
             [node, '-p', expression],
-            `&& ${JSON.stringify(node)} -p ${JSON.stringify(expression)}`,
+            `&& ${suffixExecutable} -p ${JSON.stringify(expression)}`,
             { argv0: 'validated-helm-alias', env: environment }
         );
 

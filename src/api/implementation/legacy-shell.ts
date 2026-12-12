@@ -211,7 +211,7 @@ function legacyShellInvocation(prefix: readonly string[], command: string, envir
         return `"%${key}%"`;
     }).join(' ');
     if (usesArgv0Launcher) {
-        renderedPrefix = `"${path.win32.join(systemRoot, 'System32', 'cmd.exe')}" /d /v:off /s /c "set "ELECTRON_RUN_AS_NODE=1"^&^& ${renderedPrefix}"`;
+        renderedPrefix = `"${path.win32.join(systemRoot, 'System32', 'cmd.exe')}" /d /v:off /s /c set "ELECTRON_RUN_AS_NODE=1"^&^& ${renderedPrefix}`;
     }
     return {
         executable: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
