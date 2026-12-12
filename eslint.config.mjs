@@ -1,6 +1,126 @@
 import globals from "globals";
 import tsParser from "@typescript-eslint/parser";
 import tsPlugin from "@typescript-eslint/eslint-plugin";
+import { getPropertyName, getStaticValue } from "@eslint-community/eslint-utils";
+
+const shellOptionMessage = "Set process shell options to the literal false value or omit them; pass executable arguments separately.";
+
+const commandGuardrails = {
+    rules: {
+        "no-unverified-shell-option": {
+            meta: {
+                type: "problem",
+                schema: [],
+                messages: {
+                    unsafe: shellOptionMessage,
+                },
+            },
+            create(context) {
+                const services = context.sourceCode.parserServices;
+                const checker = services.program?.getTypeChecker();
+                const scope = (node) => context.sourceCode.getScope(node);
+                const staticPropertyName = (node) => {
+                    if (!node.computed && node.key.type === "Identifier") {
+                        return node.key.name;
+                    }
+                    return getStaticValue(node.key, scope(node))?.value;
+                };
+                const isShellProperty = (node) => staticPropertyName(node) === "shell";
+                const isVerifiedShellService = (node) => {
+                    if (!checker || node.type !== "Identifier") {
+                        return false;
+                    }
+                    const variable = scope(node).references.find((reference) => reference.identifier === node)?.resolved;
+                    const trustedDefinition = variable?.defs.length === 1 &&
+                        (variable.defs[0].type === "ImportBinding" ||
+                            (variable.defs[0].type === "Parameter" && variable.defs[0].name.type === "Identifier"));
+                    const written = variable?.references.some((reference) => reference.isWrite());
+                    if (!trustedDefinition || written) {
+                        return false;
+                    }
+                    const type = checker.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(node));
+                    const symbol = type.aliasSymbol || type.getSymbol();
+                    return symbol?.getName() === "Shell" && symbol.declarations?.some((declaration) =>
+                        declaration.getSourceFile().fileName.replaceAll("\\", "/").endsWith("/src/shell.ts")
+                    );
+                };
+                const checkProperty = (node) => {
+                    if (!isShellProperty(node) || !node.value) {
+                        return;
+                    }
+                    const staticValue = getStaticValue(node.value, scope(node));
+                    if (staticValue?.value === false || isVerifiedShellService(node.value)) {
+                        return;
+                    }
+                    if (node.type !== "PropertyDefinition" || staticValue?.value === true) {
+                        context.report({ node, messageId: "unsafe" });
+                    }
+                };
+                const checkAssignmentTarget = (node, allowFalse) => {
+                    if (["TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression", "TSTypeAssertion"].includes(node.type)) {
+                        checkAssignmentTarget(node.expression, allowFalse);
+                        return;
+                    }
+                    if (node.type === "MemberExpression") {
+                        if (node.object.type !== "ThisExpression" && getPropertyName(node, scope(node)) === "shell" && !allowFalse) {
+                            context.report({ node, messageId: "unsafe" });
+                        }
+                        return;
+                    }
+                    if (node.type === "AssignmentPattern") {
+                        checkAssignmentTarget(node.left, false);
+                        return;
+                    }
+                    if (node.type === "ArrayPattern") {
+                        node.elements.forEach((element) => element && checkAssignmentTarget(element, false));
+                        return;
+                    }
+                    if (node.type === "ObjectPattern") {
+                        node.properties.forEach((property) => {
+                            if (property.type === "Property") {
+                                checkAssignmentTarget(property.value, false);
+                            } else {
+                                checkAssignmentTarget(property.argument, false);
+                            }
+                        });
+                    }
+                };
+                return {
+                    AssignmentExpression(node) {
+                        const allowFalse = node.operator === "=" && getStaticValue(node.right, scope(node))?.value === false;
+                        checkAssignmentTarget(node.left, allowFalse);
+                    },
+                    AccessorProperty: checkProperty,
+                    ForInStatement(node) {
+                        checkAssignmentTarget(node.left, false);
+                    },
+                    ForOfStatement(node) {
+                        checkAssignmentTarget(node.left, false);
+                    },
+                    MethodDefinition(node) {
+                        if (node.kind === "get" && isShellProperty(node) && node.value.body.body.some((statement) =>
+                            statement.type === "ReturnStatement" && getStaticValue(statement.argument, scope(statement))?.value === true
+                        )) {
+                            context.report({ node, messageId: "unsafe" });
+                        }
+                    },
+                    Property(node) {
+                        if (node.parent.type === "ObjectExpression") {
+                            checkProperty(node);
+                        }
+                    },
+                    PropertyDefinition: checkProperty,
+                    TSParameterProperty(node) {
+                        if (node.parameter.type === "AssignmentPattern" && node.parameter.left.type === "Identifier" &&
+                            node.parameter.left.name === "shell" && getStaticValue(node.parameter.right, scope(node))?.value === true) {
+                            context.report({ node, messageId: "unsafe" });
+                        }
+                    },
+                };
+            },
+        },
+    },
+};
 
 const noTerminalText = {
     selector: "MemberExpression[computed=false][property.name='sendText']",
@@ -12,46 +132,6 @@ const noComputedTerminalText = {
     message: "Do not reference Terminal.sendText; launch an executable with shellArgs.",
 };
 
-const noShellOption = {
-    selector: "Property[key.name='shell'][value.value=true]",
-    message: "Do not enable shell parsing; pass executable arguments separately.",
-};
-
-const noComputedShellOption = {
-    selector: "Property[key.value='shell'][value.value=true]",
-    message: "Do not enable shell parsing; pass executable arguments separately.",
-};
-
-const noShellAssignment = {
-    selector: "AssignmentExpression[left.type='MemberExpression'][left.property.name='shell'][right.value=true]",
-    message: "Do not enable shell parsing; pass executable arguments separately.",
-};
-
-const noComputedShellAssignment = {
-    selector: "AssignmentExpression[left.type='MemberExpression'][left.computed=true][left.property.value='shell'][right.value=true]",
-    message: "Do not enable shell parsing; pass executable arguments separately.",
-};
-
-const noDynamicShellOption = {
-    selector: "Property[key.name='shell']:not([value.value=false]):matches([value.type='Literal'], [value.type='Identifier'][value.name=/^(?:true|false)$/], [value.type='ConditionalExpression'], [value.type='LogicalExpression'])",
-    message: "Set shell to the literal false value or omit it; pass executable arguments separately.",
-};
-
-const noDynamicComputedShellOption = {
-    selector: "Property[key.value='shell']:not([value.value=false]):matches([value.type='Literal'], [value.type='Identifier'][value.name=/^(?:true|false)$/], [value.type='ConditionalExpression'], [value.type='LogicalExpression'])",
-    message: "Set shell to the literal false value or omit it; pass executable arguments separately.",
-};
-
-const noDynamicShellAssignment = {
-    selector: "AssignmentExpression[left.type='MemberExpression'][left.property.name='shell']:not([right.value=false]):matches([right.type='Literal'], [right.type='Identifier'][right.name=/^(?:true|false)$/], [right.type='ConditionalExpression'], [right.type='LogicalExpression'])",
-    message: "Set shell to the literal false value or omit it; pass executable arguments separately.",
-};
-
-const noDynamicComputedShellAssignment = {
-    selector: "AssignmentExpression[left.type='MemberExpression'][left.computed=true][left.property.value='shell']:not([right.value=false]):matches([right.type='Literal'], [right.type='Identifier'][right.name=/^(?:true|false)$/], [right.type='ConditionalExpression'], [right.type='LogicalExpression'])",
-    message: "Set shell to the literal false value or omit it; pass executable arguments separately.",
-};
-
 const noNonliteralRequire = {
     selector: "CallExpression[callee.name='require']:not([arguments.0.type='Literal'])",
     message: "Do not dynamically construct module names; command-execution imports must remain statically enforceable.",
@@ -60,26 +140,6 @@ const noNonliteralRequire = {
 const noNonliteralDynamicImport = {
     selector: "ImportExpression:not([source.type='Literal'])",
     message: "Do not dynamically construct module names; command-execution imports must remain statically enforceable.",
-};
-
-const noNonliteralShellOption = {
-    selector: "Property[key.name='shell']:not([value.value=false]):not([value.type='Identifier'][value.name='shell'])",
-    message: "Set process shell options to the literal false value; pass executable arguments separately.",
-};
-
-const noNonliteralComputedShellOption = {
-    selector: "Property[key.value='shell']:not([value.value=false]):not([value.type='Identifier'][value.name='shell'])",
-    message: "Set process shell options to the literal false value; pass executable arguments separately.",
-};
-
-const noNonliteralShellAssignment = {
-    selector: "AssignmentExpression[left.type='MemberExpression'][left.property.name='shell'][left.object.type!='ThisExpression']:not([right.value=false])",
-    message: "Set process shell options to the literal false value; pass executable arguments separately.",
-};
-
-const noNonliteralComputedShellAssignment = {
-    selector: "AssignmentExpression[left.type='MemberExpression'][left.computed=true][left.property.value='shell'][left.object.type!='ThisExpression']:not([right.value=false])",
-    message: "Set process shell options to the literal false value; pass executable arguments separately.",
 };
 
 const noCommonJsChildProcess = {
@@ -132,6 +192,7 @@ export default [
         },
         plugins: {
             "@typescript-eslint": tsPlugin,
+            "command-guardrails": commandGuardrails,
         },
         rules: {
             "@typescript-eslint/prefer-for-of": "error",
@@ -161,6 +222,7 @@ export default [
                 "as-needed",
             ],
             "spaced-comment": "warn",
+            "command-guardrails/no-unverified-shell-option": "error",
             "no-restricted-imports": [
                 "error",
                 {
@@ -184,20 +246,8 @@ export default [
                 "error",
                 noTerminalText,
                 noComputedTerminalText,
-                noShellOption,
-                noComputedShellOption,
-                noShellAssignment,
-                noComputedShellAssignment,
-                noDynamicShellOption,
-                noDynamicComputedShellOption,
-                noDynamicShellAssignment,
-                noDynamicComputedShellAssignment,
                 noNonliteralRequire,
                 noNonliteralDynamicImport,
-                noNonliteralShellOption,
-                noNonliteralComputedShellOption,
-                noNonliteralShellAssignment,
-                noNonliteralComputedShellAssignment,
                 noCommonJsChildProcess,
                 noCommonJsShellJs,
                 noImportEqualsChildProcess,
@@ -259,8 +309,10 @@ export default [
         },
         plugins: {
             "@typescript-eslint": tsPlugin,
+            "command-guardrails": commandGuardrails,
         },
         rules: {
+            "command-guardrails/no-unverified-shell-option": "error",
             "no-restricted-imports": [
                 "error",
                 {
@@ -275,20 +327,8 @@ export default [
                 "error",
                 noTerminalText,
                 noComputedTerminalText,
-                noShellOption,
-                noComputedShellOption,
-                noShellAssignment,
-                noComputedShellAssignment,
-                noDynamicShellOption,
-                noDynamicComputedShellOption,
-                noDynamicShellAssignment,
-                noDynamicComputedShellAssignment,
                 noNonliteralRequire,
                 noNonliteralDynamicImport,
-                noNonliteralShellOption,
-                noNonliteralComputedShellOption,
-                noNonliteralShellAssignment,
-                noNonliteralComputedShellAssignment,
                 noCommonJsChildProcess,
                 noCommonJsShellJs,
                 noDynamicChildProcess,
