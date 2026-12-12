@@ -1,7 +1,11 @@
 import * as assert from 'assert';
+import childProcesses = require('child_process');
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as sinon from 'sinon';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
 import { apiVersion } from '../../src/api/implementation/helm/versions';
 import { HelmV1 } from '../../src/api/contract/helm/v1';
 import { executeLegacyShellCommand } from '../../src/api/implementation/legacy-shell';
@@ -28,6 +32,39 @@ suite('Helm v1 compatibility', () => {
 
         assert.strictEqual(result.code, 0);
         assert.strictEqual(result.stdout.trim(), 'validated-helm-alias');
+    });
+
+    test('quotes the complete pinned cmd.exe command without Node escaping', async () => {
+        const sandbox = sinon.createSandbox();
+        const child = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            stdin: new PassThrough(),
+            pid: 123,
+            exitCode: null,
+            signalCode: null,
+            kill: sinon.stub().returns(true),
+        });
+        sandbox.stub(process, 'platform').value('win32');
+        const spawn = sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
+
+        try {
+            const resultPromise = executeLegacyShellCommand(['C:\\Program Files\\Helm\\helm.exe'], 'version && echo ok', {
+                env: { SystemRoot: 'C:\\Windows' },
+            });
+            child.emit('close', 0);
+
+            assert.deepStrictEqual(await resultPromise, { code: 0, stdout: '', stderr: '' });
+            assert.strictEqual(spawn.firstCall.args[0], 'C:\\Windows\\System32\\cmd.exe');
+            assert.deepStrictEqual(spawn.firstCall.args[1], [
+                '/d', '/v:off', '/s', '/c', '""%VSCODE_KUBERNETES_V1_ARG_0%" version && echo ok"',
+            ]);
+            assert.strictEqual(spawn.firstCall.args[2]?.env?.VSCODE_KUBERNETES_V1_ARG_0, 'C:\\Program Files\\Helm\\helm.exe');
+            assert.strictEqual(spawn.firstCall.args[2]?.shell, false);
+            assert.strictEqual(spawn.firstCall.args[2]?.windowsVerbatimArguments, true);
+        } finally {
+            sandbox.restore();
+        }
     });
 
     test('escalates cleanup after the shell exits with a resistant descendant', async function () {

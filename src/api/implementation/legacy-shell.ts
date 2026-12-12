@@ -26,6 +26,7 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
             env: shell.env,
             detached: process.platform !== 'win32',
             shell: false,
+            windowsVerbatimArguments: shell.windowsVerbatimArguments,
             windowsHide: true,
         };
         const child = spawn(shell.executable, shell.args, spawnOptions);
@@ -142,7 +143,7 @@ function terminateProcessTree(child: ChildProcess, environment: NodeJS.ProcessEn
     return () => clearTimeout(timer);
 }
 
-function legacyShellInvocation(prefix: readonly string[], command: string, environment: NodeJS.ProcessEnv, argv0?: string): { readonly executable: string; readonly args: string[]; readonly env: NodeJS.ProcessEnv } {
+function legacyShellInvocation(prefix: readonly string[], command: string, environment: NodeJS.ProcessEnv, argv0?: string): { readonly executable: string; readonly args: string[]; readonly env: NodeJS.ProcessEnv; readonly windowsVerbatimArguments?: boolean } {
     if (prefix.length === 0 || prefix.some((value) => CONTROL_CHARACTERS.test(value))) {
         throw new Error('Legacy command launcher is invalid.');
     }
@@ -189,8 +190,9 @@ function legacyShellInvocation(prefix: readonly string[], command: string, envir
     }).join(' ');
     return {
         executable: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
-        args: ['/d', '/v:off', '/s', '/c', `${renderedPrefix} ${command}`],
+        args: ['/d', '/v:off', '/s', '/c', `"${renderedPrefix} ${command}"`],
         env,
+        windowsVerbatimArguments: true,
     };
 }
 
