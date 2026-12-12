@@ -43,7 +43,9 @@ The released Helm and kubectl v1 APIs accept one command string and historically
 support shell syntax. `src/api/implementation/legacy-shell.ts` is the only
 extension source allowed to invoke a shell. It starts a fixed `/bin/sh` or pinned
 system `cmd.exe` with `shell: false`, isolates the extension-selected launcher
-prefix from caller command text, and bounds output. New APIs and all
+prefix from caller command text, uses a fixed guest-shell bootstrap for WSL
+compatibility strings, rejects unsupported non-POSIX guest shells, and bounds
+output. New APIs and all
 extension-owned features must use argument arrays.
 
 Fixed shell scripts remain where a shell is part of the required semantics:

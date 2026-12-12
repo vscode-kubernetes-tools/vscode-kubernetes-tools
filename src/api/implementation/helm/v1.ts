@@ -21,7 +21,9 @@ class HelmV1Impl implements HelmV1 {
         try {
             return await executeLegacyShellCommand(resolved.prefix, command, { ...resolved.options, onSpawn: monitorForAuthPrompt });
         } catch (error) {
-            await vscode.window.showErrorMessage(String(error));
+            void Promise.resolve(vscode.window.showErrorMessage(String(error))).catch((notificationError) => {
+                console.error(`Unable to show Helm v1 failure: ${String(notificationError)}`);
+            });
             return undefined;
         }
     }

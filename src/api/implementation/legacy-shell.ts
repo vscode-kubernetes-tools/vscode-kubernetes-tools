@@ -13,6 +13,7 @@ export interface LegacyShellOptions {
     readonly env?: NodeJS.ProcessEnv;
     readonly stdin?: string;
     readonly argv0?: string;
+    readonly wslExecutable?: string;
     readonly onSpawn?: (process: ChildProcess) => void;
 }
 
@@ -20,7 +21,7 @@ export interface LegacyShellOptions {
 // compatibility boundary isolated here; extension-owned execution must use argv.
 export function executeLegacyShellCommand(prefix: readonly string[], command: string, options: LegacyShellOptions): Promise<ShellResult> {
     return new Promise<ShellResult>((resolve, reject) => {
-        const shell = legacyShellInvocation(prefix, command, options.env || process.env, options.argv0);
+        const shell = legacyShellInvocation(prefix, command, options.env || process.env, options.argv0, options.wslExecutable);
         const spawnOptions: SpawnOptions = {
             cwd: options.cwd,
             env: shell.env,
@@ -149,16 +150,32 @@ function terminateProcessTree(child: ChildProcess, environment: NodeJS.ProcessEn
     return () => clearTimeout(timer);
 }
 
-function legacyShellInvocation(prefix: readonly string[], command: string, environment: NodeJS.ProcessEnv, argv0?: string): { readonly executable: string; readonly args: string[]; readonly env: NodeJS.ProcessEnv; readonly windowsVerbatimArguments?: boolean } {
+function legacyShellInvocation(prefix: readonly string[], command: string, environment: NodeJS.ProcessEnv, argv0?: string, wslExecutable?: string): { readonly executable: string; readonly args: string[]; readonly env: NodeJS.ProcessEnv; readonly windowsVerbatimArguments?: boolean } {
     if (prefix.length === 0 || prefix.some((value) => CONTROL_CHARACTERS.test(value))) {
         throw new Error('Legacy command launcher is invalid.');
     }
+    if (wslExecutable) {
+        if (argv0 || CONTROL_CHARACTERS.test(wslExecutable) ||
+            (!path.win32.isAbsolute(wslExecutable) && !path.isAbsolute(wslExecutable))) {
+            throw new Error('Legacy WSL command launcher is invalid.');
+        }
+        return {
+            executable: wslExecutable,
+            args: [
+                '--exec', '/bin/sh', '-c',
+                'shell=${SHELL:-/bin/sh}; case ${shell##*/} in sh|ash|dash|bash|zsh|ksh) ;; *) printf "%s\\n" "Unsupported WSL shell for the v1 command API: $shell" >&2; exit 126;; esac; script=$1; shift; exec "$shell" -c "$script" "$@"',
+                'vscode-kubernetes-wsl-v1', `"$@" ${command}`, 'vscode-kubernetes-v1', ...prefix,
+            ],
+            env: environment,
+        };
+    }
     let commandPrefix = prefix;
-    let env = environment;
+    let usesArgv0Launcher = false;
     if (argv0 && argv0 !== prefix[0]) {
         if (CONTROL_CHARACTERS.test(argv0)) {
             throw new Error('Legacy command launcher is invalid.');
         }
+        usesArgv0Launcher = true;
         commandPrefix = [
             process.execPath,
             '-e',
@@ -169,13 +186,12 @@ function legacyShellInvocation(prefix: readonly string[], command: string, envir
             environment.ELECTRON_RUN_AS_NODE || '',
             ...prefix.slice(1),
         ];
-        env = { ...environment, ELECTRON_RUN_AS_NODE: '1' };
     }
     if (process.platform !== 'win32') {
         return {
             executable: '/bin/sh',
-            args: ['-c', `"$@" ${command}`, 'vscode-kubernetes-v1', ...commandPrefix],
-            env,
+            args: ['-c', `${usesArgv0Launcher ? 'ELECTRON_RUN_AS_NODE=1 ' : ''}"$@" ${command}`, 'vscode-kubernetes-v1', ...commandPrefix],
+            env: environment,
         };
     }
 
@@ -188,12 +204,15 @@ function legacyShellInvocation(prefix: readonly string[], command: string, envir
     if (!systemRoot || !path.win32.isAbsolute(systemRoot)) {
         throw new Error('Unable to find the Windows system command interpreter.');
     }
-    env = { ...env };
-    const renderedPrefix = commandPrefix.map((value, index) => {
+    const env = { ...environment };
+    let renderedPrefix = commandPrefix.map((value, index) => {
         const key = `VSCODE_KUBERNETES_V1_ARG_${index}`;
         env[key] = value;
         return `"%${key}%"`;
     }).join(' ');
+    if (usesArgv0Launcher) {
+        renderedPrefix = `"${path.win32.join(systemRoot, 'System32', 'cmd.exe')}" /d /v:off /s /c "set "ELECTRON_RUN_AS_NODE=1"^&^& ${renderedPrefix}"`;
+    }
     return {
         executable: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
         args: ['/d', '/v:off', '/s', '/c', `"${renderedPrefix} ${command}"`],

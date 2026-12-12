@@ -493,9 +493,10 @@ suite('Kubectl terminal security', () => {
         resolveOld({ code: 0, stdout: '', stderr: '' });
 
         assert.deepStrictEqual(await resolution, {
-            prefix: ['C:\\Windows\\System32\\wsl.exe', '--exec', '/new/kubectl'],
+            prefix: ['/new/kubectl'],
             cwd: '/workspace',
             env: { SystemRoot: 'C:\\Windows', WSLENV: 'KUBECONFIG/u' },
+            wslExecutable: 'C:\\Windows\\System32\\wsl.exe',
         });
         kubectl.dispose();
     });

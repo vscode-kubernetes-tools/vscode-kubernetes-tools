@@ -32,6 +32,22 @@ suite('Kubectl v1 compatibility', () => {
         assert.strictEqual(result?.stderr, '');
     });
 
+    test('returns immediately after reporting invoke failures', async () => {
+        const reportError = new Promise<string | undefined>(() => {});
+        (vscode.window.showErrorMessage as sinon.SinonStub).returns(reportError);
+        const api = impl({
+            resolveLegacyCommand: sinon.stub().resolves({ prefix: [], env: process.env }),
+        } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+
+        const result = await Promise.race([
+            api.invokeCommand('version'),
+            new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+        ]);
+
+        assert.strictEqual(result, undefined);
+        sinon.assert.calledOnce(vscode.window.showErrorMessage as sinon.SinonStub);
+    });
+
     test('rejects hostile port-forward values before process launch', async () => {
         const spawnCommandArgs = sinon.stub();
         const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
@@ -49,6 +65,29 @@ suite('Kubectl v1 compatibility', () => {
         sinon.assert.notCalled(spawnCommandArgs);
     });
 
+    test('reports startup failures without waiting for notification dismissal', async () => {
+        const failure = {
+            resultKind: 'exec-failed' as const,
+            execProgram: { binBaseName: 'kubectl', configKeyName: 'kubectl', displayName: 'Kubectl', offersInstall: true },
+            command: 'port-forward',
+            error: 'spawn failed',
+        };
+        const reportError = new Promise<void>(() => {});
+        const reportFailure = sinon.stub().returns(reportError);
+        const api = impl({
+            spawnCommandArgs: sinon.stub().resolves(failure),
+            reportFailure,
+        } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+
+        const result = await Promise.race([
+            api.portForward('api-0', 'default', 9000, 80),
+            new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+        ]);
+
+        assert.strictEqual(result, undefined);
+        sinon.assert.calledOnceWithExactly(reportFailure, failure, { whatFailed: 'Failed to start port forwarding' });
+    });
+
     test('passes valid port-forward values as exact arguments', async () => {
         const child = childProcess();
         const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
@@ -59,6 +98,19 @@ suite('Kubectl v1 compatibility', () => {
 
         assert.ok(await result);
         sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a'], sinon.match.func);
+    });
+
+    test('recognizes readiness before truncating a large output chunk', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = childProcess();
+        const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
+        const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'team-a', 9000, 80);
+        child.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n' + 'x'.repeat(8192));
+        await clock.tickAsync(15001);
+
+        assert.ok(await result);
+        sinon.assert.notCalled(child.kill);
     });
 
     test('preserves an empty namespace as omitted', async () => {

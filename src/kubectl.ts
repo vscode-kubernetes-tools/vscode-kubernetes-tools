@@ -42,7 +42,7 @@ export interface Kubectl {
     parseJSON<T>(execResult: ExecResult): Errorable<T>;
     readTableArgs(args: readonly string[]): Promise<ParsedExecResult<Dictionary<string>[]>>;
 
-    resolveLegacyCommand(): Promise<{ readonly prefix: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv } | undefined>;
+    resolveLegacyCommand(): Promise<{ readonly prefix: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly wslExecutable?: string } | undefined>;
 
     dispose(): void;
 }
@@ -203,7 +203,7 @@ class KubectlImpl implements Kubectl {
         const compat = await compatibility.check(kubectlLoadJSON);
         if (!compatibility.isGuaranteedCompatible(compat) && compat.didCheck) {
             const versionAlert = `kubectl version ${compat.clientVersion} may be incompatible with cluster Kubernetes version ${compat.serverVersion}`;
-            this.context.host.showWarningMessage(versionAlert);
+            await this.context.host.showWarningMessage(versionAlert);
         }
     }
 
@@ -264,7 +264,9 @@ class KubectlImpl implements Kubectl {
             host.showInformationMessage(success.stdout);
         } else {
             console.log(logText(this.context, execResult));
-            this.checkPossibleIncompatibility(execResult);
+            void this.checkPossibleIncompatibility(execResult).catch((error) => {
+                console.error(`Unable to check kubectl compatibility after a failure: ${String(error)}`);
+            });
         }
         return success;
     }
@@ -276,7 +278,9 @@ class KubectlImpl implements Kubectl {
             await discardFailureInteractive(this.context, execResult, discardFailureOptions);
         }
         console.log(logText(this.context, execResult));
-        this.checkPossibleIncompatibility(execResult);
+        void this.checkPossibleIncompatibility(execResult).catch((error) => {
+            console.error(`Unable to check kubectl compatibility after a failure: ${String(error)}`);
+        });
     }
 
     async promptInstallDependencies(execResult: ExecBinNotFound, message: string): Promise<void> {
@@ -292,7 +296,7 @@ class KubectlImpl implements Kubectl {
         return ExecResult.map(er, (s) => parseLineOutput(s.split('\n').filter((line) => line.length > 0), KUBECTL_OUTPUT_COLUMN_SEPARATOR));
     }
 
-    async resolveLegacyCommand(): Promise<{ readonly prefix: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv } | undefined> {
+    async resolveLegacyCommand(): Promise<{ readonly prefix: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly wslExecutable?: string } | undefined> {
         while (true) {
             const revision = this.context.binaryRevision;
             const executable = await resolveKubectlPath(this.context, CheckPresentMessageMode.Command, path);
@@ -302,18 +306,20 @@ class KubectlImpl implements Kubectl {
             const options = this.context.shell.execOpts();
             let prefix: readonly string[];
             let environment = options.env;
+            let wslExecutable: string | undefined;
             if (getUseWsl()) {
                 const wsl = getWindowsSystemExecutable('wsl.exe', environment || process.env);
                 if (!wsl) {
                     return undefined;
                 }
-                prefix = [wsl, '--exec', executable];
+                prefix = [executable];
+                wslExecutable = wsl;
                 environment = wslTerminalEnvironment(environment || process.env);
             } else {
                 prefix = [executable];
             }
             if (revision === this.context.binaryRevision) {
-                return { prefix, cwd: options.cwd, env: environment };
+                return { prefix, cwd: options.cwd, env: environment, ...(wslExecutable ? { wslExecutable } : {}) };
             }
         }
     }

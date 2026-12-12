@@ -1122,7 +1122,8 @@ export async function legacyHelmCommand(mode: EnsureMode): Promise<{ readonly pr
         if (!wsl) {
             return undefined;
         }
-        prefix = [wsl, '--exec', executable.path, ...(executable.argsPrefix || [])];
+        prefix = [executable.path, ...(executable.argsPrefix || [])];
+        return { prefix, options: { cwd: options.cwd, env: options.env, wslExecutable: wsl } };
     } else {
         prefix = [executable.path, ...(executable.argsPrefix || [])];
     }

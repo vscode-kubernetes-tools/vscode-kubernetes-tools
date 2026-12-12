@@ -25,10 +25,13 @@ class KubectlV1Impl implements KubectlV1 {
             return await executeLegacyShellCommand(resolved.prefix, command, {
                 cwd: resolved.cwd,
                 env: resolved.env,
+                wslExecutable: resolved.wslExecutable,
                 onSpawn: monitorForAuthPrompt,
             });
         } catch (error) {
-            await vscode.window.showErrorMessage(String(error));
+            void Promise.resolve(vscode.window.showErrorMessage(String(error))).catch((notificationError) => {
+                console.error(`Unable to show kubectl v1 failure: ${String(notificationError)}`);
+            });
             return undefined;
         }
     }
@@ -46,6 +49,9 @@ class KubectlV1Impl implements KubectlV1 {
         const authPrompt = new Promise<void>((resolve) => { reportAuthPrompt = resolve; });
         const result = await this.kubectl.spawnCommandArgs(cmd, () => reportAuthPrompt?.());
         if (result.resultKind !== 'exec-child-process-started') {
+            void this.kubectl.reportFailure(result, { whatFailed: 'Failed to start port forwarding' }).catch((reportingError) => {
+                console.error(`Unable to report kubectl v1 port-forward failure: ${String(reportingError)}`);
+            });
             return undefined;
         }
         const pfProcess = result.childProcess;
@@ -113,10 +119,12 @@ function waitForOutput(process: ChildProcess, pattern: RegExp, authPrompt: Promi
             resolve(result);
         };
         const onData = (data: Buffer | string) => {
-            output = (output + data.toString()).slice(-4096);
-            if (pattern.test(output)) {
+            const candidate = output + data.toString();
+            if (pattern.test(candidate)) {
                 finish(WaitForOutputResult.Success);
+                return;
             }
+            output = candidate.slice(-4096);
         };
         const onClose = () => finish(WaitForOutputResult.ProcessExited);
         const onError = () => finish(WaitForOutputResult.ProcessExited);

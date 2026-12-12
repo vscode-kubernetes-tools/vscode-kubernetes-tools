@@ -8,7 +8,10 @@ import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import { apiVersion } from '../../src/api/implementation/helm/versions';
 import { HelmV1 } from '../../src/api/contract/helm/v1';
+import { invokeHelmV1Command } from '../../src/api/implementation/helm/v1';
 import { executeLegacyShellCommand } from '../../src/api/implementation/legacy-shell';
+import * as helmExec from '../../src/helm.exec';
+import * as vscode from 'vscode';
 
 suite('Helm v1 compatibility', () => {
     test('preserves the public command-string contract', async () => {
@@ -32,6 +35,87 @@ suite('Helm v1 compatibility', () => {
 
         assert.strictEqual(result.code, 0);
         assert.strictEqual(result.stdout.trim(), 'validated-helm-alias');
+    });
+
+    test('does not leak shim environment changes into shell suffixes', async () => {
+        const node = process.env.npm_node_execpath;
+        assert.ok(node && path.isAbsolute(node));
+        const environment = { ...process.env };
+        delete environment.ELECTRON_RUN_AS_NODE;
+        const expression = `process.env.ELECTRON_RUN_AS_NODE || 'unset'`;
+        const result = await executeLegacyShellCommand(
+            [node, '-p', expression],
+            `&& ${JSON.stringify(node)} -p ${JSON.stringify(expression)}`,
+            { argv0: 'validated-helm-alias', env: environment }
+        );
+
+        assert.strictEqual(result.code, 0);
+        assert.deepStrictEqual(result.stdout.trim().split(/\r?\n/), ['unset', 'unset']);
+    });
+
+    test('preserves guest-shell interpretation for WSL command strings', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-wsl-'));
+        const wsl = path.join(directory, 'wsl');
+        fs.writeFileSync(wsl, '#!/bin/sh\n[ "$1" = "--exec" ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
+        try {
+            const result = await executeLegacyShellCommand(
+                ['/usr/bin/printf', '<%s>\\n'],
+                `get pods --namespace='team-a' --selector='app in (api,worker)'`,
+                { env: process.env, wslExecutable: wsl }
+            );
+
+            assert.strictEqual(result.code, 0);
+            assert.deepStrictEqual(result.stdout.trim().split('\n'), [
+                '<get>', '<pods>', '<--namespace=team-a>', '<--selector=app in (api,worker)>',
+            ]);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('fails closed for unsupported WSL guest shells', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-wsl-shell-'));
+        const wsl = path.join(directory, 'wsl');
+        const unsupported = path.join(directory, 'fish');
+        const marker = path.join(directory, 'launched');
+        fs.writeFileSync(wsl, '#!/bin/sh\n[ "$1" = "--exec" ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
+        fs.writeFileSync(unsupported, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+        try {
+            const result = await executeLegacyShellCommand(
+                ['/usr/bin/printf', '<%s>\\n'],
+                'version',
+                { env: { ...process.env, SHELL: unsupported }, wslExecutable: wsl }
+            );
+
+            assert.strictEqual(result.code, 126);
+            assert.match(result.stderr, /Unsupported WSL shell/);
+            assert.strictEqual(fs.existsSync(marker), false);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('returns immediately after reporting invoke failures', async () => {
+        const sandbox = sinon.createSandbox();
+        sandbox.stub(helmExec, 'legacyHelmCommand').resolves({ prefix: [], options: {} });
+        const reportError = new Promise<vscode.MessageItem | undefined>(() => {});
+        const showError = sandbox.stub(vscode.window, 'showErrorMessage').returns(reportError);
+        try {
+            const result = await Promise.race([
+                invokeHelmV1Command('version'),
+                new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+            ]);
+            assert.strictEqual(result, undefined);
+            sinon.assert.calledOnce(showError);
+        } finally {
+            sandbox.restore();
+        }
     });
 
     test('quotes the complete pinned cmd.exe command without Node escaping', async () => {
