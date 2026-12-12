@@ -27,7 +27,14 @@ suite('WSL argument security', () => {
         try {
             assert.deepStrictEqual(wsl.execWslSync(args), { code: 0, stdout: 'out', stderr: 'warning' });
             sinon.assert.calledOnceWithExactly(spawn, 'C:\\Windows\\System32\\wsl.exe', ['--exec', ...args], {
-                encoding: 'utf8', shell: false, windowsHide: true, maxBuffer: 20 * 1024 * 1024,
+                argv0: undefined,
+                cwd: undefined,
+                env: undefined,
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                maxBuffer: 20 * 1024 * 1024,
+                stdio: 'pipe',
             });
             assert.strictEqual(args[0], 'cat');
         } finally {
@@ -124,6 +131,21 @@ suite('WSL argument security', () => {
         sinon.assert.calledOnce(stat);
         sinon.assert.calledOnce(unlink);
         sinon.assert.notCalled(invoke);
+    });
+
+    test('keeps hidden entries out of host directory listings', () => {
+        (config.getUseWsl as sinon.SinonStub).returns(false);
+        const directory = nativeFs.mkdtempSync(path.join(os.tmpdir(), 'shell-listing-'));
+        nativeFs.writeFileSync(path.join(directory, '.DS_Store'), 'hidden');
+        nativeFs.writeFileSync(path.join(directory, 'schema.json'), '{}');
+        nativeFs.mkdirSync(path.join(directory, '.metadata'));
+        nativeFs.mkdirSync(path.join(directory, 'v1.30.0'));
+
+        try {
+            assert.deepStrictEqual(shell.ls(directory), ['schema.json', 'v1.30.0']);
+        } finally {
+            nativeFs.rmSync(directory, { recursive: true, force: true });
+        }
     });
 
     test('uses literal argv for home, which, cat, and ls helpers', () => {

@@ -1,24 +1,234 @@
 import * as assert from 'assert';
+import childProcesses = require('child_process');
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as sinon from 'sinon';
-import * as helmExec from '../../src/helm.exec';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
 import { apiVersion } from '../../src/api/implementation/helm/versions';
 import { HelmV1 } from '../../src/api/contract/helm/v1';
+import { invokeHelmV1Command } from '../../src/api/implementation/helm/v1';
+import { executeLegacyShellCommand } from '../../src/api/implementation/legacy-shell';
+import * as helmExec from '../../src/helm.exec';
+import * as vscode from 'vscode';
 
 suite('Helm v1 compatibility', () => {
     test('preserves the public command-string contract', async () => {
-        const command = 'template "chart path" | external-consumer-pipeline';
-        const result = { code: 0, stdout: 'rendered', stderr: 'warning' };
-        const helmExecAsync = sinon.stub(helmExec, 'helmExecAsync').resolves(result);
+        const api = apiVersion('v1');
+        assert.strictEqual(api.available, true);
+        assert.strictEqual(typeof (api.api as HelmV1).invokeCommand, 'function');
+    });
+
+    test('bounds and returns output from the isolated compatibility shell', async () => {
+        const result = await executeLegacyShellCommand([process.execPath], `-p 1+1 && ${JSON.stringify(process.execPath)} -p 2+2`, {
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        });
+        assert.deepStrictEqual(result, { code: 0, stdout: '2\n4\n', stderr: '' });
+    });
+
+    test('preserves a validated launcher alias as argv0', async () => {
+        const result = await executeLegacyShellCommand([process.execPath, '-p', 'process.argv0'], '', {
+            argv0: 'validated-helm-alias',
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        });
+
+        assert.strictEqual(result.code, 0);
+        assert.strictEqual(result.stdout.trim(), 'validated-helm-alias');
+    });
+
+    test('does not leak shim environment changes into shell suffixes', async () => {
+        const node = process.env.npm_node_execpath;
+        assert.ok(node && path.isAbsolute(node));
+        const environment = { ...process.env };
+        delete environment.ELECTRON_RUN_AS_NODE;
+        const expression = `process.env.ELECTRON_RUN_AS_NODE || 'unset'`;
+        const suffixExecutable = process.platform === 'win32' ? `"${node}"` : JSON.stringify(node);
+        const result = await executeLegacyShellCommand(
+            [node, '-p', expression],
+            `&& ${suffixExecutable} -p ${JSON.stringify(expression)}`,
+            { argv0: 'validated-helm-alias', env: environment }
+        );
+
+        assert.strictEqual(result.code, 0);
+        assert.deepStrictEqual(result.stdout.trim().split(/\r?\n/), ['unset', 'unset']);
+    });
+
+    test('preserves guest-shell interpretation for WSL command strings', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-wsl-'));
+        const wsl = path.join(directory, 'wsl');
+        fs.writeFileSync(wsl, '#!/bin/sh\n[ "$1" = "--exec" ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
+        try {
+            const result = await executeLegacyShellCommand(
+                ['/usr/bin/printf', '<%s>\\n'],
+                `get pods --namespace='team-a' --selector='app in (api,worker)'`,
+                { env: process.env, wslExecutable: wsl }
+            );
+
+            assert.strictEqual(result.code, 0);
+            assert.deepStrictEqual(result.stdout.trim().split('\n'), [
+                '<get>', '<pods>', '<--namespace=team-a>', '<--selector=app in (api,worker)>',
+            ]);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('fails closed for unsupported WSL guest shells', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-wsl-shell-'));
+        const wsl = path.join(directory, 'wsl');
+        const unsupported = path.join(directory, 'fish');
+        const marker = path.join(directory, 'launched');
+        fs.writeFileSync(wsl, '#!/bin/sh\n[ "$1" = "--exec" ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
+        fs.writeFileSync(unsupported, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+        try {
+            const result = await executeLegacyShellCommand(
+                ['/usr/bin/printf', '<%s>\\n'],
+                'version',
+                { env: { ...process.env, SHELL: unsupported }, wslExecutable: wsl }
+            );
+
+            assert.strictEqual(result.code, 126);
+            assert.match(result.stderr, /Unsupported WSL shell/);
+            assert.strictEqual(fs.existsSync(marker), false);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('returns immediately after reporting invoke failures', async () => {
+        const sandbox = sinon.createSandbox();
+        sandbox.stub(helmExec, 'legacyHelmCommand').resolves({ prefix: [], options: {} });
+        const reportError = new Promise<vscode.MessageItem | undefined>(() => {});
+        const showError = sandbox.stub(vscode.window, 'showErrorMessage').returns(reportError);
+        try {
+            const result = await Promise.race([
+                invokeHelmV1Command('version'),
+                new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+            ]);
+            assert.strictEqual(result, undefined);
+            sinon.assert.calledOnce(showError);
+        } finally {
+            sandbox.restore();
+        }
+    });
+
+    test('quotes the complete pinned cmd.exe command without Node escaping', async () => {
+        const sandbox = sinon.createSandbox();
+        const child = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            stdin: new PassThrough(),
+            pid: 123,
+            exitCode: null,
+            signalCode: null,
+            kill: sinon.stub().returns(true),
+        });
+        sandbox.stub(process, 'platform').value('win32');
+        const spawn = sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
 
         try {
-            const api = apiVersion('v1');
-            assert.strictEqual(api.available, true);
-            const actual = await (api.api as HelmV1).invokeCommand(command);
+            const resultPromise = executeLegacyShellCommand(['C:\\Program Files\\Helm\\helm.exe'], 'version && echo ok', {
+                env: { SystemRoot: 'C:\\Windows' },
+            });
+            child.emit('close', 0);
 
-            assert.strictEqual(actual, result);
-            sinon.assert.calledOnceWithExactly(helmExecAsync, command);
+            assert.deepStrictEqual(await resultPromise, { code: 0, stdout: '', stderr: '' });
+            assert.strictEqual(spawn.firstCall.args[0], 'C:\\Windows\\System32\\cmd.exe');
+            assert.deepStrictEqual(spawn.firstCall.args[1], [
+                '/d', '/v:off', '/s', '/c', '""%VSCODE_KUBERNETES_V1_ARG_0%" version && echo ok"',
+            ]);
+            assert.strictEqual(spawn.firstCall.args[2]?.env?.VSCODE_KUBERNETES_V1_ARG_0, 'C:\\Program Files\\Helm\\helm.exe');
+            assert.strictEqual(spawn.firstCall.args[2]?.shell, false);
+            assert.strictEqual(spawn.firstCall.args[2]?.windowsVerbatimArguments, true);
         } finally {
-            helmExecAsync.restore();
+            sandbox.restore();
+        }
+    });
+
+    test('escalates cleanup after the shell exits with a resistant descendant', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        this.timeout(15000);
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'helm-v1-cleanup-'));
+        const marker = path.join(directory, 'helper.pid');
+        let helperPid: number | undefined;
+
+        try {
+            await assert.rejects(
+                executeLegacyShellCommand(
+                    [process.execPath],
+                    `${JSON.stringify(require.resolve('./fixtures/legacy-shell-process-tree'))} ${JSON.stringify(marker)}`,
+                    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
+                ),
+                /output exceeded/
+            );
+            helperPid = Number(fs.readFileSync(marker, 'utf8'));
+            assert.ok(Number.isInteger(helperPid) && helperPid > 0);
+            await waitForProcessExit(helperPid);
+        } finally {
+            if (helperPid && isProcessRunning(helperPid)) {
+                process.kill(helperPid, 'SIGKILL');
+            }
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('does not escalate after an exited POSIX process group is gone', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const sandbox = sinon.createSandbox();
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            stdin: new PassThrough(),
+            pid: 424242,
+            exitCode: 0,
+            signalCode: null,
+            kill: sinon.stub().returns(false),
+        });
+        sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
+        const kill = sandbox.stub(process, 'kill');
+        kill.withArgs(-child.pid, 'SIGTERM').throws(Object.assign(new Error('missing process group'), { code: 'ESRCH' }));
+
+        try {
+            const result = executeLegacyShellCommand(['/bin/true'], '', { env: process.env });
+            child.stdout.write(Buffer.alloc(20 * 1024 * 1024 + 1));
+            await clock.tickAsync(5001);
+
+            await assert.rejects(result, /output exceeded/);
+            sinon.assert.calledOnceWithExactly(kill, -child.pid, 'SIGTERM');
+            sinon.assert.notCalled(child.kill);
+        } finally {
+            sandbox.restore();
         }
     });
 });
+
+async function waitForProcessExit(pid: number): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (isProcessRunning(pid)) {
+        if (Date.now() >= deadline) {
+            throw new Error(`Timed out waiting for legacy helper process ${pid} to exit.`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+}
+
+function isProcessRunning(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+}

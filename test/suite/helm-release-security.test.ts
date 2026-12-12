@@ -20,7 +20,6 @@ const executeHelmCommand = helmExecutable.executeHelmCommand;
 suite('Helm release security', () => {
     let sandbox: sinon.SinonSandbox;
     let execute: sinon.SinonStub;
-    let legacyExec: sinon.SinonStub;
     let warning: sinon.SinonStub;
     let error: sinon.SinonStub;
     let information: sinon.SinonStub;
@@ -29,7 +28,6 @@ suite('Helm release security', () => {
     setup(() => {
         sandbox = sinon.createSandbox();
         sandbox.stub(shell, 'which').returns('/test/helm');
-        legacyExec = sandbox.stub(shell, 'exec').rejects(new Error('Legacy Helm shell execution is not allowed.'));
         sandbox.stub(helmExecutable, 'resolveHelmExecutableForExecution').resolves({ path: process.execPath });
         execute = sandbox.stub(helmExecutable, 'executeHelmCommand');
         warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
@@ -41,11 +39,7 @@ suite('Helm release security', () => {
     });
 
     teardown(() => {
-        try {
-            sinon.assert.notCalled(legacyExec);
-        } finally {
-            sandbox.restore();
-        }
+        sandbox.restore();
     });
 
     test('round-trips release URI values without adding query fields or fragments', () => {
@@ -558,7 +552,6 @@ suite('Helm release virtual documents', () => {
             execProgram: { binBaseName: 'helm', configKeyName: 'helm', displayName: 'Helm', offersInstall: true },
             command: '', stdout: 'release content',
         });
-        sandbox.stub(helmExec, 'helmInvokeCommandWithFeedback').rejects(new Error('Legacy Helm execution is not allowed.'));
         showErrorMessage = sinon.stub().resolves(undefined);
         provider = new KubernetesResourceVirtualFileSystemProvider({} as Kubectl, { showErrorMessage } as unknown as Host);
     });

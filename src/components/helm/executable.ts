@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import type { ChildProcess } from 'child_process';
+import type { ChildProcess } from '../../process';
 import { execPath, isWindowsCommandScript } from '../../binutil';
 import { CommandInvocation, executeCommand, ProcessResult } from '../../process';
 import type { Shell } from '../../shell';
@@ -152,7 +152,11 @@ async function resolveWslHelmExecutable(
             { path: configuredExecutable } : undefined;
     }
 
-    const found = await executeWsl(wsl, ['/usr/bin/which', 'helm'], cwd, environment, execute);
+    const found = await executeWsl(wsl, [
+        '/bin/sh', '-c',
+        'exec /usr/bin/env VSCODE_KUBERNETES_TOOL="$1" "${SHELL:-/bin/sh}" -c \'which -- "$VSCODE_KUBERNETES_TOOL"\'',
+        'vscode-kubernetes-which', 'helm',
+    ], cwd, environment, execute);
     const alias = found.code === 0 ? singleAbsoluteWslPath(found.stdout) : undefined;
     if (!alias) {
         return undefined;

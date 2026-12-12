@@ -1,9 +1,9 @@
 import * as os from 'os';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
 
 import { fs } from '../../fs';
 import { Platform, Shell } from "../../shell";
+import { executeCommandSync } from '../../process';
 
 export function vsKubernetesFolder(shell: Shell): string {
     const originalDir = path.join(shell.home(), `.vs-kubernetes`);
@@ -68,7 +68,9 @@ export function platformArch(platform: string, machine?: string): string {
 function darwinMachine(): string {
     try {
         // Keep the kernel probe used for Rosetta detection without invoking a shell.
-        return execFileSync('/usr/bin/uname', ['-m'], { encoding: 'utf8', windowsHide: true }).trim();
+        const result = executeCommandSync({ executable: '/usr/bin/uname', args: ['-m'] });
+        const machine = result.stdout.trim();
+        return result.code === 0 && machine ? machine : os.machine();
     } catch (_err) {
         return os.machine();
     }

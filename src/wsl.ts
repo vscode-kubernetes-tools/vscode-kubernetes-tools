@@ -1,6 +1,6 @@
-import { spawnSync } from 'child_process';
 import type { ShellResult } from './shell';
 import * as path from 'path';
+import { executeCommandSync } from './process';
 
 export function getWindowsSystemExecutable(filename: string, environment: NodeJS.ProcessEnv): string | undefined {
     const key = Object.keys(environment).find((name) => name.toLowerCase() === 'systemroot') ||
@@ -21,11 +21,9 @@ export function execWslSync(args: readonly string[]): ShellResult {
     if (!executable) {
         throw new Error('Unable to find the Windows system WSL executable.');
     }
-    const result = spawnSync(executable, ['--exec', ...args], {
-        encoding: 'utf8', shell: false, windowsHide: true, maxBuffer: 20 * 1024 * 1024,
-    });
-    if (result.error) {
-        throw new Error(`Unable to run WSL: ${result.error.message}`);
+    try {
+        return executeCommandSync({ executable, args: ['--exec', ...args] });
+    } catch (error) {
+        throw new Error(`Unable to run WSL: ${error instanceof Error ? error.message : String(error)}`);
     }
-    return { code: result.status ?? -1, stdout: result.stdout || '', stderr: result.stderr || '' };
 }

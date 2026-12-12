@@ -36,6 +36,8 @@ The following example uses the Configuration API to run a third party tool with 
 `kubeconfig` as the extension:
 
 ```javascript
+import { spawn } from 'node:child_process';
+import * as nodePath from 'node:path';
 import * as k8s from 'vscode-kubernetes-tools-api';
 
 async function runMyTool() {
@@ -46,11 +48,12 @@ async function runMyTool() {
     const path = await configuration.api.getKubeconfigPath();
 
     if (path.pathType === 'host') {
-        const childProcess = shelljs.exec(`mytool --kubeconfig ${path.hostPath}`);
+        const childProcess = spawn('mytool', ['--kubeconfig', path.hostPath], { shell: false });
         // ...do things with childProcess...
     } else if (path.pathType === 'wsl') {
         // WSL-aware:
-        const childProcess = shelljs.exec(`wsl mytool --kubeconfig ${path.wslPath}`);
+        const wsl = nodePath.win32.join(process.env.SystemRoot, 'System32', 'wsl.exe');
+        const childProcess = spawn(wsl, ['--exec', 'mytool', '--kubeconfig', path.wslPath], { shell: false });
         // Non-WSL-aware:
         // vscode.window.showErrorMessage('This command is not supported on WSL.');
     } else {

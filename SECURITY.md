@@ -19,3 +19,19 @@ This information will help us triage your report more quickly.
 ## Preferred Languages
 
 We prefer all communications to be in English.
+
+## External Command Trust Model
+
+A selected kubeconfig and its Kubernetes endpoint are not trusted to return
+shell-safe data. Resource metadata, namespaces, container names, contexts,
+selectors, annotations, workspace content, and tool output remain data through
+process creation.
+
+Extension-owned execution uses an executable plus an argument array, keeps shell
+parsing disabled, uses `wsl.exe --exec` for WSL, and launches integrated terminals
+with `shellPath` and `shellArgs` instead of executable text. Display strings are
+never reused for execution. See the [maintainer command-execution policy](docs/maintenance/external-commands.md).
+
+The earlier workspace-settings vulnerability had a separate trust boundary:
+workspace configuration selected an executable. Tool-path settings remain
+machine-scoped, but that does not make cluster-returned values shell-safe.

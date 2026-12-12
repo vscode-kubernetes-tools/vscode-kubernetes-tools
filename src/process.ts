@@ -1,5 +1,7 @@
-import { spawn } from 'child_process';
-import type { ChildProcess, SpawnOptions } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
+import type { ChildProcess, SpawnOptions, SpawnSyncOptionsWithStringEncoding } from 'child_process';
+
+export type { ChildProcess };
 
 export interface CommandInvocation {
     readonly executable: string;
@@ -13,6 +15,11 @@ export interface ProcessResult {
     readonly code: number;
     readonly stdout: string;
     readonly stderr: string;
+}
+
+export interface SyncCommandInvocation extends CommandInvocation {
+    readonly maxBufferBytes?: number;
+    readonly stdio?: 'ignore' | 'pipe';
 }
 
 const MAX_BUFFER_BYTES = 20 * 1024 * 1024;
@@ -30,6 +37,28 @@ export function spawnCommand(invocation: CommandInvocation): ChildProcess {
         windowsHide: true,
     };
     return spawn(invocation.executable, [...invocation.args], options);
+}
+
+export function executeCommandSync(invocation: SyncCommandInvocation): ProcessResult {
+    const options: SpawnSyncOptionsWithStringEncoding = {
+        argv0: invocation.argv0,
+        cwd: invocation.cwd,
+        env: invocation.env,
+        encoding: 'utf8',
+        shell: false,
+        windowsHide: true,
+        maxBuffer: invocation.maxBufferBytes || MAX_BUFFER_BYTES,
+        stdio: invocation.stdio || 'pipe',
+    };
+    const result = spawnSync(invocation.executable, [...invocation.args], options);
+    if (result.error) {
+        throw result.error;
+    }
+    return {
+        code: result.status === null ? -1 : result.status,
+        stdout: result.stdout || '',
+        stderr: result.stderr || '',
+    };
 }
 
 export function executeCommand(

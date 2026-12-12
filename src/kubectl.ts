@@ -1,15 +1,15 @@
 import { Terminal, Disposable, ThemeIcon } from 'vscode';
-import { ChildProcess, spawn as spawnChildProcess } from "child_process";
+import type { ChildProcess } from "./process";
 import { Host, host, LongRunningUIOptions, ProcessTerminalExecution, ProcessTerminalOptions } from './host';
 import { FS } from './fs';
-import { Shell, ShellResult } from './shell';
+import { Shell } from './shell';
 import * as binutil from './binutil';
 import { Errorable } from './errorable';
 import { parseLineOutput } from './outputUtils';
 import * as compatibility from './components/kubectl/compatibility';
-import { getActiveKubeconfig, getToolPath, affectsUs, getUseWsl, KubectlVersioning, suppressKubectlNotFound } from './components/config/config';
+import { getActiveKubeconfig, getToolPath, getUseWsl, KubectlVersioning, suppressKubectlNotFound } from './components/config/config';
 import { ensureSuitableKubectl } from './components/kubectl/autoversion';
-import { invokeForResult, invokeForResultArgs, ExternalBinary, FindBinaryStatus, ExecResult, ExecSucceeded, discardFailureInteractive, logText, parseJSON, findBinary, showErrorMessageWithInstallPrompt, parseTable, ExecBinNotFound, invokeTracking, FailedExecResult, ParsedExecResult, parseLinedText, BackgroundExecResult, invokeBackground, RunningProcess, ArgsBackgroundExecResult, invokeBackgroundArgs } from './binutilplusplus';
+import { invokeForResultArgs, ExternalBinary, FindBinaryStatus, ExecResult, ExecSucceeded, discardFailureInteractive, logText, parseJSON, findBinary, showErrorMessageWithInstallPrompt, ExecBinNotFound, FailedExecResult, ParsedExecResult, ArgsBackgroundExecResult, invokeBackgroundArgs } from './binutilplusplus';
 import { updateYAMLSchema } from './yaml-support/yaml-schema';
 import { Dictionary } from './utils/dictionary';
 import { getWindowsSystemExecutable } from './wsl';
@@ -17,34 +17,18 @@ import { getWindowsSystemExecutable } from './wsl';
 const KUBECTL_OUTPUT_COLUMN_SEPARATOR = /\s\s+/g;
 
 export interface Kubectl {
-    // entangledly shouty but retained for API backcompat
-    legacyInvokeAsync(command: string, stdin?: string): Promise<ShellResult | undefined>;
-    legacySpawnAsChild(command: string[]): Promise<ChildProcess | undefined>;
-
-    invokeInNewTerminal(command: string, terminalName: string, onClose?: (e: Terminal) => any, pipeTo?: string, iconPath?: ThemeIcon): Promise<Disposable>;
-    invokeInSharedTerminal(command: string): Promise<void>;
-    runAsTerminal(command: string[], terminalName: string): Promise<void>;
     invokeArgsInNewTerminal(args: readonly string[], terminalName: string, onClose?: (e: Terminal) => any, iconPath?: ThemeIcon): Promise<Disposable>;
     invokeArgsInOutputTerminal(args: readonly string[], terminalName: string): Promise<void>;
 
-    // TODO: analyse uses for these and convert these over
-    asLines(command: string): Promise<Errorable<string[]>>;
-    asJson<T>(command: string): Promise<Errorable<T>>;
     asJsonArgs<T>(args: readonly string[]): Promise<Errorable<T>>;
 
     // silent (unless you explicitly ask it to be shouty)
     ensurePresent(options: EnsurePresentOptions): Promise<boolean>;
-    invokeCommand(command: string, stdin?: string): Promise<ExecResult>;
     invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult>;
-    invokeCommandThen<T>(command: string, fn: (execResult: ExecResult) => T): Promise<T>;
-    observeCommand(args: string[]): Promise<RunningProcess>;
-    spawnCommand(args: string[]): Promise<BackgroundExecResult>;
-    spawnCommandArgs(args: readonly string[]): Promise<ArgsBackgroundExecResult>;
+    spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult>;
 
     // transiently shouty
-    invokeCommandWithFeedback(command: string, uiOptions: string | LongRunningUIOptions): Promise<ExecResult>;
     invokeCommandArgsWithFeedback(args: readonly string[], uiOptions: string | LongRunningUIOptions): Promise<ExecResult>;
-    invokeCommandWithFeedbackThen<T>(command: string, uiOptions: string | LongRunningUIOptions, fn: (execResult: ExecResult) => T): Promise<T>;
 
     // proper shouty
     reportResult(execResult: ExecResult, options: ReportResultOptions): Promise<ExecSucceeded | undefined>;
@@ -56,13 +40,9 @@ export interface Kubectl {
     // TODO: can we get rid of these?
     // silent
     parseJSON<T>(execResult: ExecResult): Errorable<T>;
-    parseTable(execResult: ExecResult): Errorable<Dictionary<string>[]>;
-
-    // readXxx = invokeCommand + parseXxx
-    // silent
-    readJSON<T>(command: string): Promise<ParsedExecResult<T>>;
-    readTable(command: string): Promise<ParsedExecResult<Dictionary<string>[]>>;
     readTableArgs(args: readonly string[]): Promise<ParsedExecResult<Dictionary<string>[]>>;
+
+    resolveLegacyCommand(): Promise<{ readonly prefix: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly wslExecutable?: string } | undefined>;
 
     dispose(): void;
 }
@@ -127,9 +107,6 @@ class KubectlImpl implements Kubectl {
         if (watchExecutionConfiguration && host.onDidChangeConfiguration) {
             let executionConfiguration = kubectlExecutionConfiguration(this.context, watchActiveKubeconfig);
             this.configurationChangeDisposable = host.onDidChangeConfiguration((change) => {
-                if (affectsUs(change)) {
-                    this.disposeSharedTerminal();
-                }
                 if (!affectsKubectlExecutionConfiguration(change)) {
                     return;
                 }
@@ -143,7 +120,6 @@ class KubectlImpl implements Kubectl {
                 this.context.binPath = KUBECTL_BINARY.binBaseName;
                 this.context.status = undefined;
                 checkedCompatibility = false;
-                this.disposeSharedTerminal();
                 this.terminateOutputTerminals();
             });
         }
@@ -151,9 +127,6 @@ class KubectlImpl implements Kubectl {
 
     private readonly context: Context;
     private readonly configurationChangeDisposable: Disposable | undefined;
-    private sharedTerminal: Terminal | null = null;
-    private sharedTerminalConfigurationDisposable: Disposable | undefined;
-    private sharedTerminalCloseDisposable: Disposable | undefined;
     private childProcesses: ChildProcess[] = [];
     private readonly outputTerminalExecutions = new Set<ProcessTerminalExecution>();
     private readonly pendingOutputTerminalLaunches = new Set<AbortController>();
@@ -162,38 +135,6 @@ class KubectlImpl implements Kubectl {
 
     checkPresent(errorMessageMode: CheckPresentMessageMode): Promise<boolean> {
         return checkPresent(this.context, errorMessageMode);
-    }
-    legacyInvokeAsync(command: string, stdin?: string, callback?: (proc: ChildProcess) => void): Promise<ShellResult | undefined> {
-        return invokeAsync(this.context, command, stdin, callback);
-    }
-    legacySpawnAsChild(command: string[]): Promise<ChildProcess | undefined> {
-        return spawnAsChild(this.context, command, (child) => {
-            if (child) {
-                this.childProcesses.push(child);
-            }
-        });
-    }
-    async invokeInNewTerminal(command: string, terminalName: string, onClose?: (e: Terminal) => any, pipeTo?: string, iconPath?: ThemeIcon): Promise<Disposable> {
-        const terminal = await createLegacyTerminal(this.context, command, pipeTo, terminalName, iconPath);
-        if (!terminal) {
-            return new Disposable(() => {});
-        }
-        const disposable = this.context.host.onDidCloseTerminal(onClose ? onClose : onCloseDefault(terminal.processId));
-        return disposable;
-    }
-    async invokeInSharedTerminal(command: string): Promise<void> {
-        const revision = this.context.binaryRevision;
-        if (!await checkPresent(this.context, CheckPresentMessageMode.Command)) {
-            return;
-        }
-        if (revision !== this.context.binaryRevision) {
-            return this.invokeInSharedTerminal(command);
-        }
-        const terminal = this.getSharedTerminal();
-        sendToTerminal(command, undefined, terminal);
-    }
-    async runAsTerminal(command: string[], terminalName: string): Promise<void> {
-        await runAsTerminal(this.context, command, terminalName);
     }
     async invokeArgsInNewTerminal(args: readonly string[], terminalName: string, onClose?: (e: Terminal) => any, iconPath?: ThemeIcon): Promise<Disposable> {
         const terminal = await runAsTerminal(this.context, args, terminalName, iconPath);
@@ -238,15 +179,6 @@ class KubectlImpl implements Kubectl {
             this.pendingOutputTerminalLaunches.delete(cancellation);
         }
     }
-    asLines(command: string): Promise<Errorable<string[]>> {
-        return asLines(this.context, command);
-    }
-    fromLines(command: string): Promise<Errorable<{ [key: string]: string }[]>> {
-        return fromLines(this.context, command);
-    }
-    asJson<T>(command: string): Promise<Errorable<T>> {
-        return asJson(this.context, command);
-    }
     async asJsonArgs<T>(args: readonly string[]): Promise<Errorable<T>> {
         try {
             return this.parseJSON<T>(await this.invokeCommandArgs(args));
@@ -254,35 +186,6 @@ class KubectlImpl implements Kubectl {
             return { succeeded: false, error: ['Kubectl returned invalid JSON.'] };
         }
     }
-    private getSharedTerminal(): Terminal {
-        if (!this.sharedTerminal) {
-            this.sharedTerminal = this.context.host.createTerminal('kubectl');
-            this.sharedTerminalCloseDisposable = this.context.host.onDidCloseTerminal((terminal) => {
-                if (terminal === this.sharedTerminal) {
-                    this.sharedTerminal = null;
-                    this.sharedTerminalCloseDisposable?.dispose();
-                    this.sharedTerminalCloseDisposable = undefined;
-                }
-            });
-            if (!this.configurationChangeDisposable) {
-                this.sharedTerminalConfigurationDisposable ??= this.context.host.onDidChangeConfiguration((change) => {
-                    if (affectsUs(change)) {
-                        this.disposeSharedTerminal();
-                    }
-                });
-            }
-        }
-        return this.sharedTerminal;
-    }
-
-    private disposeSharedTerminal(): void {
-        const terminal = this.sharedTerminal;
-        this.sharedTerminal = null;
-        this.sharedTerminalCloseDisposable?.dispose();
-        this.sharedTerminalCloseDisposable = undefined;
-        terminal?.dispose();
-    }
-
     async checkPossibleIncompatibility(afterError: ExecResult): Promise<void> {
         if (checkedCompatibility) {
             return;
@@ -293,14 +196,14 @@ class KubectlImpl implements Kubectl {
 
         checkedCompatibility = true;
         const kubectl = this;
-        async function kubectlLoadJSON(cmd: string): Promise<Errorable<compatibility.Version>> {
-            const json = await kubectl.readJSON<compatibility.Version>(cmd);
+        async function kubectlLoadJSON(args: readonly string[]): Promise<Errorable<compatibility.Version>> {
+            const json = ExecResult.map<compatibility.Version>(await kubectl.invokeCommandArgs(args), JSON.parse);
             return ExecResult.asErrorable(json, {});
         }
         const compat = await compatibility.check(kubectlLoadJSON);
         if (!compatibility.isGuaranteedCompatible(compat) && compat.didCheck) {
             const versionAlert = `kubectl version ${compat.clientVersion} may be incompatible with cluster Kubernetes version ${compat.serverVersion}`;
-            this.context.host.showWarningMessage(versionAlert);
+            await this.context.host.showWarningMessage(versionAlert);
         }
     }
 
@@ -321,34 +224,12 @@ class KubectlImpl implements Kubectl {
         return false;
     }
 
-    async invokeCommand(command: string, stdin?: string): Promise<ExecResult> {
-        return await invokeForResult(this.context, command, stdin);
-    }
-
     async invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult> {
         return await invokeForResultArgs(this.context, args, stdin);
     }
 
-    async invokeCommandThen<T>(command: string, fn: (execResult: ExecResult) => T): Promise<T> {
-        const er = await this.invokeCommand(command);
-        const result = fn(er);
-        return result;
-    }
-
-    async observeCommand(args: string[]): Promise<RunningProcess> {
-        return await invokeTracking(this.context, args);
-    }
-
-    async spawnCommand(args: string[]): Promise<BackgroundExecResult> {
-        const execResult = await invokeBackground(this.context, args);
-        if (execResult.resultKind === 'exec-child-process-started') {
-            this.childProcesses.push(execResult.childProcess);
-        }
-        return execResult;
-    }
-
-    async spawnCommandArgs(args: readonly string[]): Promise<ArgsBackgroundExecResult> {
-        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal);
+    async spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult> {
+        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal, onAuthPrompt);
         if (result.resultKind === 'exec-child-process-started') {
             const child = result.childProcess;
             if (this.backgroundCancellation.signal.aborted) {
@@ -367,24 +248,10 @@ class KubectlImpl implements Kubectl {
         return result;
     }
 
-    async invokeCommandWithFeedback(command: string, uiOptions: string | LongRunningUIOptions): Promise<ExecResult> {
-        return await this.context.host.longRunning(uiOptions, () =>
-            this.invokeCommand(command)
-        );
-    }
-
     async invokeCommandArgsWithFeedback(args: readonly string[], uiOptions: string | LongRunningUIOptions): Promise<ExecResult> {
         return await this.context.host.longRunning(uiOptions, () =>
             this.invokeCommandArgs(args)
         );
-    }
-
-    async invokeCommandWithFeedbackThen<T>(command: string, uiOptions: string | LongRunningUIOptions, fn: (execResult: ExecResult) => T): Promise<T> {
-        const er = await this.context.host.longRunning(uiOptions, () =>
-            this.invokeCommand(command)
-        );
-        const result = fn(er);
-        return result;
     }
 
     async reportResult(execResult: ExecResult, options: ReportResultOptions): Promise<ExecSucceeded | undefined> {
@@ -397,7 +264,9 @@ class KubectlImpl implements Kubectl {
             host.showInformationMessage(success.stdout);
         } else {
             console.log(logText(this.context, execResult));
-            this.checkPossibleIncompatibility(execResult);
+            void this.checkPossibleIncompatibility(execResult).catch((error) => {
+                console.error(`Unable to check kubectl compatibility after a failure: ${String(error)}`);
+            });
         }
         return success;
     }
@@ -409,7 +278,9 @@ class KubectlImpl implements Kubectl {
             await discardFailureInteractive(this.context, execResult, discardFailureOptions);
         }
         console.log(logText(this.context, execResult));
-        this.checkPossibleIncompatibility(execResult);
+        void this.checkPossibleIncompatibility(execResult).catch((error) => {
+            console.error(`Unable to check kubectl compatibility after a failure: ${String(error)}`);
+        });
     }
 
     async promptInstallDependencies(execResult: ExecBinNotFound, message: string): Promise<void> {
@@ -420,30 +291,42 @@ class KubectlImpl implements Kubectl {
         return parseJSON<T>(execResult);
     }
 
-    parseTable(execResult: ExecResult): Errorable<Dictionary<string>[]> {
-        return parseTable(execResult, KUBECTL_OUTPUT_COLUMN_SEPARATOR);
-    }
-
-    async readJSON<T>(command: string): Promise<ParsedExecResult<T>> {
-        const er = await this.invokeCommand(command);
-        return ExecResult.map(er, (s) => JSON.parse(s) as T);
-    }
-
-    async readTable(command: string): Promise<ParsedExecResult<Dictionary<string>[]>> {
-        const er = await this.invokeCommand(command);
-        return ExecResult.map(er, (s) => parseLinedText(s, KUBECTL_OUTPUT_COLUMN_SEPARATOR));
-    }
-
     async readTableArgs(args: readonly string[]): Promise<ParsedExecResult<Dictionary<string>[]>> {
         const er = await this.invokeCommandArgs(args);
-        return ExecResult.map(er, (s) => parseLinedText(s, KUBECTL_OUTPUT_COLUMN_SEPARATOR));
+        return ExecResult.map(er, (s) => parseLineOutput(s.split('\n').filter((line) => line.length > 0), KUBECTL_OUTPUT_COLUMN_SEPARATOR));
+    }
+
+    async resolveLegacyCommand(): Promise<{ readonly prefix: readonly string[]; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly wslExecutable?: string } | undefined> {
+        while (true) {
+            const revision = this.context.binaryRevision;
+            const executable = await resolveKubectlPath(this.context, CheckPresentMessageMode.Command, path);
+            if (!executable) {
+                return undefined;
+            }
+            const options = this.context.shell.execOpts();
+            let prefix: readonly string[];
+            let environment = options.env;
+            let wslExecutable: string | undefined;
+            if (getUseWsl()) {
+                const wsl = getWindowsSystemExecutable('wsl.exe', environment || process.env);
+                if (!wsl) {
+                    return undefined;
+                }
+                prefix = [executable];
+                wslExecutable = wsl;
+                environment = wslTerminalEnvironment(environment || process.env);
+            } else {
+                prefix = [executable];
+            }
+            if (revision === this.context.binaryRevision) {
+                return { prefix, cwd: options.cwd, env: environment, ...(wslExecutable ? { wslExecutable } : {}) };
+            }
+        }
     }
 
     dispose() {
         this.disposed = true;
         this.configurationChangeDisposable?.dispose();
-        this.sharedTerminalConfigurationDisposable?.dispose();
-        this.disposeSharedTerminal();
         this.ownedKubectl?.dispose();
         this.backgroundCancellation.abort();
         this.terminateOutputTerminals();
@@ -480,21 +363,6 @@ function affectsKubectlExecutionConfiguration(change: { affectsConfiguration(sec
         'vscode-kubernetes.kubectl-path-mac',
         'vscode-kubernetes.kubectl-path-linux',
     ].some((section) => change.affectsConfiguration(section));
-}
-
-function onCloseDefault(processId: Thenable<number | undefined>): (e: Terminal) => any {
-    return async (t) => {
-        if (t.exitStatus
-            && t.exitStatus.code) {
-            return;
-        }
-        const terminalProcessId = await processId;
-        const eventProcessId = await t.processId;
-        if (eventProcessId !== terminalProcessId) {
-            return;
-        }
-        t.dispose();
-    };
 }
 
 export function create(versioning: KubectlVersioning, host: Host, fs: FS, shell: Shell): Kubectl {
@@ -554,84 +422,6 @@ function getCheckKubectlContextMessage(errorMessageMode: CheckPresentMessageMode
         return ' Cannot execute command.';
     }
     return '';
-}
-
-async function invokeAsync(context: Context, command: string, stdin?: string, callback?: (proc: ChildProcess) => void): Promise<ShellResult | undefined> {
-    const bin = await resolveKubectlPath(context, CheckPresentMessageMode.Command, baseKubectlPath);
-    if (bin) {
-        const cmd = `${bin} ${command}`;
-        let sr: ShellResult | undefined;
-        if (stdin) {
-            sr = await context.shell.exec(cmd, stdin);
-        } else {
-            sr = await context.shell.execStreaming(cmd, callback);
-        }
-        if (sr && sr.code !== 0) {
-            checkPossibleIncompatibilityLegacy(context);
-        }
-        return sr;
-    } else {
-        return { code: -1, stdout: '', stderr: '' };
-    }
-}
-
-async function checkPossibleIncompatibilityLegacy(context: Context): Promise<void> {
-    if (checkedCompatibility) {
-        return;
-    }
-    checkedCompatibility = true;
-    const compat = await compatibility.check((cmd) => asJson<compatibility.Version>(context, cmd));
-    if (!compatibility.isGuaranteedCompatible(compat) && compat.didCheck) {
-        const versionAlert = `kubectl version ${compat.clientVersion} may be incompatible with cluster Kubernetes version ${compat.serverVersion}`;
-        context.host.showWarningMessage(versionAlert);
-    }
-}
-
-async function spawnAsChild(context: Context, command: string[], callback?: (proc: ChildProcess) => void): Promise<ChildProcess | undefined> {
-    const executable = await resolveKubectlPath(context, CheckPresentMessageMode.Command, path);
-    if (executable) {
-        const child = await spawnChildProcess(executable, command, context.shell.execOpts());
-        if (callback) {
-            callback(child);
-        }
-        return child;
-    }
-    return undefined;
-}
-
-function sendToTerminal(command: string, pipeTo: string | undefined, terminal: Terminal): void {
-    // This legacy API runs in the user's configured terminal shell. Feature migrations replace it with direct argv terminals.
-    const kubectlCommand = `kubectl ${command}`;
-    terminal.sendText(pipeTo ? `${kubectlCommand} | ${pipeTo}` : kubectlCommand);
-    terminal.show();
-}
-
-async function createLegacyTerminal(
-    context: Context,
-    command: string,
-    pipeTo: string | undefined,
-    terminalName: string,
-    iconPath?: ThemeIcon
-): Promise<Terminal | undefined> {
-    while (true) {
-        const revision = context.binaryRevision;
-        if (!await checkPresent(context, CheckPresentMessageMode.Command)) {
-            if (revision !== context.binaryRevision) {
-                continue;
-            }
-            return undefined;
-        }
-        if (revision !== context.binaryRevision) {
-            continue;
-        }
-        const terminal = context.host.createTerminal(terminalName, undefined, undefined, iconPath);
-        if (revision !== context.binaryRevision) {
-            terminal.dispose();
-            continue;
-        }
-        sendToTerminal(command, pipeTo, terminal);
-        return terminal;
-    }
 }
 
 async function runAsTerminal(context: Context, command: readonly string[], terminalName: string, iconPath?: ThemeIcon): Promise<Terminal | undefined> {
@@ -723,66 +513,6 @@ async function unquotedBaseKubectlPath(context: Context): Promise<string> {
         bin = 'kubectl';
     }
     return bin;
-}
-
-async function baseKubectlPath(context: Context): Promise<string> {
-    let bin = await unquotedBaseKubectlPath(context);
-    if (bin && bin.includes(' ')) {
-        bin = `"${bin}"`;
-    }
-    return bin;
-}
-
-async function asLines(context: Context, command: string): Promise<Errorable<string[]>> {
-    const shellResult = await invokeAsync(context, command, undefined, killProcessCallback);
-    if (!shellResult) {
-        return { succeeded: false, error: [`Unable to run command (${command})`] };
-    }
-
-    if (shellResult.code === 0) {
-        let lines = shellResult.stdout.split('\n');
-        lines.shift();
-        lines = lines.filter((l) => l.length > 0);
-        return { succeeded: true, result: lines };
-
-    }
-    return { succeeded: false, error: [ shellResult.stderr ] };
-}
-
-async function fromLines(context: Context, command: string): Promise<Errorable<{ [key: string]: string }[]>> {
-    const shellResult = await invokeAsync(context, command, undefined, killProcessCallback);
-    if (!shellResult) {
-        return { succeeded: false, error: [`Unable to run command (${command})`] };
-    }
-
-    if (shellResult.code === 0) {
-        let lines = shellResult.stdout.split('\n');
-        lines = lines.filter((l) => l.length > 0);
-        const parsedOutput = parseLineOutput(lines, KUBECTL_OUTPUT_COLUMN_SEPARATOR);
-        return { succeeded: true, result: parsedOutput };
-    }
-    return { succeeded: false, error: [ shellResult.stderr ] };
-}
-
-async function asJson<T>(context: Context, command: string): Promise<Errorable<T>> {
-    const shellResult = await invokeAsync(context, command, undefined, killProcessCallback);
-    if (!shellResult) {
-        return { succeeded: false, error: [`Unable to run command (${command})`] };
-    }
-
-    if (shellResult.code === 0) {
-        return { succeeded: true, result: JSON.parse(shellResult.stdout.trim()) as T };
-
-    }
-    return { succeeded: false, error: [ shellResult.stderr ] };
-}
-
-function killProcessCallback(): (process: ChildProcess) => void {
-    return (process: ChildProcess) => {
-        if (!process.killed) {
-            process.kill();
-        }
-    };
 }
 
 async function path(context: Context): Promise<string> {

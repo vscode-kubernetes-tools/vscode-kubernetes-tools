@@ -142,7 +142,7 @@ async function getServerVersion(kubectl: Kubectl, context: string): Promise<stri
     if (cachedVersions.versions[context]) {
         return cachedVersions.versions[context];
     }
-    const versionInfo = await kubectl.readJSON<any>('version -o json');
+    const versionInfo = ExecResult.map<any>(await kubectl.invokeCommandArgs(['version', '-o', 'json']), JSON.parse);
     if (ExecResult.failed(versionInfo)) {
         return undefined;
     }
