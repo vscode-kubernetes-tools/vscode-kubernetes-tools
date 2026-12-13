@@ -385,6 +385,248 @@ suite("Kustomize patch index, overlapping rescans", () => {
 
 });
 
+// A kustomization whose reads can be held open, and whose directory can be deleted. A held
+// read returns the file's contents regardless: those are bytes obtained before the delete,
+// which is exactly what makes a read that lands afterwards stale. Every read that starts
+// after the delete fails, as it would on disk.
+function deletableKustomization(target: vscode.Uri, contents: string) {
+    const gates: Array<() => void> = [];
+    let toHold = 0;
+    let deleted = false;
+    const passThrough = index.forTesting.readFile;
+    index.forTesting.readFile = async (uri: vscode.Uri) => {
+        if (uri.fsPath !== target.fsPath) {
+            return passThrough(uri);
+        }
+        if (toHold > 0) {
+            toHold--;
+            await new Promise<void>((resolve) => gates.push(resolve));
+            return Buffer.from(contents);
+        }
+        if (deleted) {
+            throw vscode.FileSystemError.FileNotFound(uri);
+        }
+        return Buffer.from(contents);
+    };
+    return {
+        gates,
+        holdNext: (count: number) => { toHold += count; },
+        delete: () => { deleted = true; },
+        isDeleted: () => deleted,
+    };
+}
+
+// The directory-operation gate. VS Code reports a folder delete or rename and not the
+// files inside it, so the gate decides from the path alone whether a kustomization could
+// have gone with it. A key it cannot see gets no rescan, and nothing else comes for it.
+// That includes keys that are in play but not published yet: a first read still in
+// flight, and a key a scan has found but not committed.
+suite("Kustomize patch index, a folder delete or rename against keys not yet published", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    test("...reconciles a delete of the parent folder while a first read is in flight", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+
+        // The watcher's read of a newly created kustomization, holding bytes it got before
+        // the folder went.
+        const reading = index.forTesting.reindexOne(ghost);
+        assert.strictEqual(1, file.gates.length, 'expected the first read to be in flight');
+
+        file.delete();
+        await index.forTesting.filesDeleted([fixtureUri('ghost')]);
+
+        file.gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a first read that landed after its folder was deleted stayed indexed');
+    });
+
+    test("...reconciles a rename of the parent folder while a first read is in flight", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+
+        const reading = index.forTesting.reindexOne(ghost);
+
+        // Nothing is at the old path any more; the new one is the watcher's to report.
+        file.delete();
+        await index.forTesting.filesRenamed([{ oldUri: fixtureUri('ghost') }]);
+
+        file.gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a first read that landed after its folder was renamed stayed indexed');
+    });
+
+    test("...reconciles a delete of the parent folder while a scan is reading a key it found for the first time", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+
+        // The walk finds the ghost until it is deleted.
+        index.forTesting.findFiles = async (glob: string) => {
+            const all = await originalFindFiles(glob);
+            return file.isDeleted() ? all : [...all, ghost];
+        };
+
+        // The scan's read of the ghost is held: the key is in its private scope only.
+        const scanning = index.forTesting.rescan();
+        await until(() => file.gates.length === 1);
+
+        file.delete();
+        const deleting = index.forTesting.filesDeleted([fixtureUri('ghost')]);
+
+        file.gates[0]();
+        await scanning;
+        await deleting;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a key the scan had found but not committed stayed indexed after its folder was deleted');
+    });
+
+});
+
+// A workspace folder removed while something is reading under it. Whatever decided the
+// key belonged to an open folder decided it before the removal, so the decision has to be
+// made again at the moment of publishing, and the removal itself must not wait on a scan
+// to take effect.
+suite("Kustomize patch index, a workspace folder removed mid-read", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+    const originalWorkspaceFolders = index.forTesting.workspaceFolders;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+    });
+
+    // A second root, as in the removed-root test above. Its kustomization stays readable
+    // throughout: only the folder is closed.
+    function withExtraRoot(name: string) {
+        const root = vscode.Uri.file(path.join(path.dirname(fixtureRoot().fsPath), name));
+        const kustomization = vscode.Uri.joinPath(root, 'kustomization.yaml');
+        const patch = vscode.Uri.joinPath(root, 'patch.yaml');
+        const file = deletableKustomization(kustomization, 'patches:\n  - path: patch.yaml\n');
+        const open = () => {
+            index.forTesting.workspaceFolders = () => [
+                ...(originalWorkspaceFolders() ?? []),
+                { uri: root, name, index: 1 },
+            ];
+        };
+        const close = () => { index.forTesting.workspaceFolders = originalWorkspaceFolders; };
+        return { kustomization, patch, file, open, close };
+    }
+
+    // Holds the walk of every scan after the first `passed`, until released.
+    function holdWalksAfter(passed: number) {
+        let walks = 0;
+        let release: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            walks++;
+            if (walks > passed) {
+                await held;
+            }
+            return originalFindFiles(glob);
+        };
+        return { release: () => release() };
+    }
+
+    test("...does not let a scan reading under the removed folder publish it", async function () {
+        this.timeout(20000);
+
+        const extra = withExtraRoot('removed-mid-scan');
+        extra.open();
+        await index.forTesting.reindexOne(extra.kustomization);
+        assert.strictEqual(true, index.isKustomizePatch(extra.patch),
+            'expected the kustomization to be indexed while its folder was open');
+
+        // Scan A reads the key while the folder is still open, and is held there.
+        extra.file.holdNext(1);
+        const walks = holdWalksAfter(1);
+        const scanA = index.forTesting.rescan();
+        await until(() => extra.file.gates.length === 1);
+
+        // The folder closes; its reconciling scan queues behind A and is held in its walk.
+        extra.close();
+        const removal = index.forTesting.rescan();
+
+        try {
+            extra.file.gates[0]();
+            await scanA;
+
+            assert.strictEqual(false, index.isKustomizePatch(extra.patch),
+                'a scan that started before the folder was removed published it afterwards');
+        } finally {
+            walks.release();
+            await removal;
+        }
+    });
+
+    test("...does not let a watcher read under the removed folder publish it", async function () {
+        this.timeout(20000);
+
+        const extra = withExtraRoot('removed-mid-read');
+        extra.open();
+        extra.file.holdNext(1);
+        const reading = index.forTesting.reindexOne(extra.kustomization);
+
+        // No scan at all here: the read is the only thing in play when the folder closes.
+        extra.close();
+        extra.file.gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(extra.patch),
+            'a read that started before the folder was removed published it afterwards');
+    });
+
+    test("...drops the removed folder's entries without waiting for a scan", async function () {
+        this.timeout(20000);
+
+        const extra = withExtraRoot('removed-before-scan');
+        extra.open();
+        await index.forTesting.reindexOne(extra.kustomization);
+        assert.strictEqual(true, index.isKustomizePatch(extra.patch),
+            'expected the kustomization to be indexed while its folder was open');
+
+        // Every walk from here on is held, so no scan can finish: whatever happens has to
+        // happen in the folder-change handler itself.
+        const walks = holdWalksAfter(0);
+        extra.close();
+        const changed = index.forTesting.workspaceFoldersChanged();
+
+        try {
+            assert.strictEqual(false, index.isKustomizePatch(extra.patch),
+                'the removed folder stayed indexed until a scan could finish');
+        } finally {
+            walks.release();
+            await changed;
+        }
+    });
+
+});
+
 async function until(condition: () => boolean): Promise<void> {
     for (let i = 0; i < 200 && !condition(); i++) {
         await new Promise((resolve) => setTimeout(resolve, 10));

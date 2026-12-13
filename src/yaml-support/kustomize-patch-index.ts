@@ -69,6 +69,11 @@ const generations = new Map<string, number>();
 let runningScan: Promise<void> | undefined;
 let queuedScan: Promise<void> | undefined;
 
+// The keys the running scan has taken into scope and not yet committed. A key the walk
+// found for the first time is in no other set until the commit, and the directory-
+// operation gate below has to be able to see it.
+let scanningKeys: ReadonlySet<string> = new Set();
+
 let allPatchPaths = new Set<string>();
 
 const onDidChangeEmitter = new vscode.EventEmitter<void>();
@@ -87,17 +92,21 @@ export function isKustomizePatch(uri: vscode.Uri): boolean {
     return allPatchPaths.has(normalisePath(uri.fsPath));
 }
 
-function coversAKnownKustomization(uri: vscode.Uri): boolean {
+// Whether a folder operation reaches any kustomization we might publish: not only the
+// ones already indexed, but a first read still in flight and a key the running scan has
+// found but not committed. Either of those can land after the folder has gone, with bytes
+// read before it went, and nothing else would come back for it -- the watcher does not
+// report the files inside a deleted folder.
+function coversAKeyInPlay(uri: vscode.Uri): boolean {
     if (uri.scheme !== 'file') {
         return false;
     }
     const target = normalisePath(uri.fsPath);
-    for (const key of patchesByKustomization.keys()) {
-        if (isAtOrUnder(key, target)) {
-            return true;
-        }
-    }
-    return false;
+    return keysInPlay().some((key) => isAtOrUnder(key, target));
+}
+
+function keysInPlay(): string[] {
+    return [...patchesByKustomization.keys(), ...pendingReads.keys(), ...scanningKeys];
 }
 
 // Whether `candidate` is `container` itself or sits somewhere beneath it. Compared a
@@ -130,7 +139,7 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
         republish();
     }, undefined, context.subscriptions);
 
-    vscode.workspace.onDidChangeWorkspaceFolders(() => { rescan(); }, undefined, context.subscriptions);
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { workspaceFoldersChanged(); }, undefined, context.subscriptions);
 
     // A file-level glob never sees a kustomization disappear along with the directory it
     // lives in: VS Code reports the folder operation and not the files inside it, so
@@ -142,25 +151,47 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
     // These two events cover deletes and renames made through VS Code, which is where
     // folders are usually moved about. Reconcile with a full scan, but only when the
     // operation actually reaches a kustomization we know of.
-    vscode.workspace.onDidDeleteFiles((e) => {
-        if (e.files.some(coversAKnownKustomization)) {
-            rescan();
-        }
-    }, undefined, context.subscriptions);
-
-    // Only the old side is worth testing: a rename cannot bring in a kustomization from
-    // outside the workspace, so anything newly relevant was already indexed under its
-    // previous path.
-    vscode.workspace.onDidRenameFiles((e) => {
-        if (e.files.some((file) => coversAKnownKustomization(file.oldUri))) {
-            rescan();
-        }
-    }, undefined, context.subscriptions);
+    vscode.workspace.onDidDeleteFiles((e) => { filesDeleted(e.files); }, undefined, context.subscriptions);
+    vscode.workspace.onDidRenameFiles((e) => { filesRenamed(e.files); }, undefined, context.subscriptions);
 
     // Awaited, unlike the rescans above: a caller has to be able to know the index is
     // populated before it decides anything about the documents already open. See the note
     // at the call site in extension.ts for why that matters.
     await rescan();
+}
+
+// The handlers for the workspace events above, kept apart from the wiring so that tests
+// drive the same gate production does. Each returns the rescan it asked for, if any.
+
+function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
+    return files.some(coversAKeyInPlay) ? rescan() : Promise.resolve();
+}
+
+// Only the old side is worth testing: a rename cannot bring in a kustomization from
+// outside the workspace, so anything newly relevant was already indexed under its
+// previous path.
+function filesRenamed(files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> {
+    return files.some((file) => coversAKeyInPlay(file.oldUri)) ? rescan() : Promise.resolve();
+}
+
+// A removed folder's entries go at once rather than when the reconciling scan gets to
+// them: that scan may queue behind one already running, and until it commits the folder's
+// patch paths would still be suppressing diagnostics. Each key taken out also takes a
+// token, so a read or a scan already in flight for it stands aside instead of putting it
+// back. The scan still runs, for what a folder being added brings in.
+function workspaceFoldersChanged(): Promise<void> {
+    const roots = currentRoots();
+    let pruned = false;
+    for (const key of keysInPlay()) {
+        if (!isUnderARoot(key, roots)) {
+            generations.set(key, nextGeneration(key));
+            pruned = patchesByKustomization.delete(key) || pruned;
+        }
+    }
+    if (pruned) {
+        republish();
+    }
+    return rescan();
 }
 
 function rescan(): Promise<void> {
@@ -219,7 +250,15 @@ async function scan(): Promise<void> {
         generations.set(key, token);
         claimed.set(key, token);
     }
+    scanningKeys = new Set(scope.keys());
+    try {
+        await readAndCommit(scope, claimed);
+    } finally {
+        scanningKeys = new Set();
+    }
+}
 
+async function readAndCommit(scope: ReadonlyMap<string, vscode.Uri>, claimed: ReadonlyMap<string, number>): Promise<void> {
     // Read into a private map: nothing reaches the index until every read is done, so the
     // index is never left empty or half-populated while we work.
     const roots = currentRoots();
@@ -237,11 +276,17 @@ async function scan(): Promise<void> {
     // Commit synchronously, skipping anything a newer read has claimed in the meantime.
     // A key that appeared after the claim above is not in scope at all, so the watcher's
     // read of it stands: it is newer than anything this scan looked at.
+    //
+    // The roots are taken again here: the ones above were taken before the reads, and a
+    // folder closed while we were reading would otherwise be published from that older
+    // answer. The commit is synchronous, so nothing can close a folder between this check
+    // and the write.
+    const rootsNow = currentRoots();
     for (const key of scope.keys()) {
         if (generations.get(key) !== claimed.get(key)) {
             continue;
         }
-        const paths = scanned.get(key);
+        const paths = isUnderARoot(key, rootsNow) ? scanned.get(key) : undefined;
         if (paths) {
             patchesByKustomization.set(key, paths);
         } else {
@@ -279,6 +324,11 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
     if (generations.get(key) !== generation) {
         return;  // superseded while we were reading
     }
+    // Again at publication, for the same reason as the scan's commit: the folder may have
+    // closed while we were reading.
+    if (!isUnderARoot(key, currentRoots())) {
+        paths = undefined;
+    }
     if (paths) {
         patchesByKustomization.set(key, paths);
     } else {
@@ -310,6 +360,9 @@ export const forTesting = {
     workspaceFolders: (): readonly vscode.WorkspaceFolder[] | undefined => vscode.workspace.workspaceFolders,
     reindexOne: (uri: vscode.Uri): Promise<void> => reindexOne(uri),
     rescan: (): Promise<void> => rescan(),
+    filesDeleted: (files: readonly vscode.Uri[]): Promise<void> => filesDeleted(files),
+    filesRenamed: (files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> => filesRenamed(files),
+    workspaceFoldersChanged: (): Promise<void> => workspaceFoldersChanged(),
 };
 
 // The index's parse step. Exported so the schema choice is covered by a test rather than
