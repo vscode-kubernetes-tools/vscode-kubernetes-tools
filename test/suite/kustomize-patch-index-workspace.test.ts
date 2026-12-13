@@ -240,6 +240,164 @@ suite("Kustomize patch index, the findFiles boundary", () => {
 
 });
 
+// Which keys a scan may treat as present. findFiles answers only for the current workspace
+// folders, so a key it omits is either a file the walk's snapshot missed, which has to be
+// read again, or a file under a folder that is no longer open, which must not be: that
+// folder is neither trusted nor watched any more, and its patch paths would otherwise stay
+// in the global suppression set for the rest of the session.
+suite("Kustomize patch index, keys the walk omitted", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+    const originalWorkspaceFolders = index.forTesting.workspaceFolders;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+    });
+
+    test("...drops a kustomization whose workspace folder was removed, though it is still readable", async function () {
+        this.timeout(20000);
+
+        // A second root, open at first. It need not exist on disk: the reads are stubbed,
+        // and always succeed, because the file is still there -- only the folder was closed.
+        const removedRoot = vscode.Uri.file(path.join(path.dirname(fixtureRoot().fsPath), 'removed-root'));
+        const kustomization = vscode.Uri.joinPath(removedRoot, 'kustomization.yaml');
+        const patch = vscode.Uri.joinPath(removedRoot, 'patch.yaml');
+
+        index.forTesting.readFile = async (uri: vscode.Uri) =>
+            uri.fsPath === kustomization.fsPath
+                ? Buffer.from('patches:\n  - path: patch.yaml\n')
+                : originalReadFile(uri);
+        index.forTesting.workspaceFolders = () => [
+            ...(originalWorkspaceFolders() ?? []),
+            { uri: removedRoot, name: 'removed-root', index: 1 },
+        ];
+
+        await index.forTesting.reindexOne(kustomization);
+        assert.strictEqual(true, index.isKustomizePatch(patch),
+            'expected the kustomization to be indexed while its folder was open');
+
+        // The folder is closed; the scan that follows does not walk it.
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+
+        assert.strictEqual(false, index.isKustomizePatch(patch),
+            'a kustomization under a removed workspace folder stayed indexed');
+    });
+
+    test("...keeps an indexed kustomization in the workspace that the walk's snapshot missed", async function () {
+        this.timeout(20000);
+
+        const missed = fixtureUri('extensionless', 'Kustomization');
+        index.forTesting.findFiles = async (glob: string) =>
+            (await originalFindFiles(glob)).filter((uri) => uri.fsPath !== missed.fsPath);
+
+        await index.forTesting.rescan();
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('extensionless', 'patch-service.yaml')),
+            'the scan dropped a file in the workspace only because the walk did not return it');
+    });
+
+});
+
+// Two rescans that overlap. Each claims what it reads, so if the newer one can supersede
+// the older after the older has claimed a key, the older one's answer is thrown away while
+// the read it invalidated is already gone -- and the newer scan, whose walk omitted the
+// key, never asks about it at all.
+suite("Kustomize patch index, overlapping rescans", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    test("...does not lose a first-time key the older scan claimed from a pending read", async function () {
+        this.timeout(20000);
+
+        // A file that exists as far as reads are concerned, but that no walk returns: it
+        // was created after the walk passed its directory.
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const contents = 'patches:\n  - path: patch.yaml\n';
+        const gates: Array<() => void> = [];
+        let held = 2;  // the watcher's read, then the older scan's
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (uri.fsPath !== ghost.fsPath) {
+                return originalReadFile(uri);
+            }
+            if (held > 0) {
+                held--;
+                await new Promise<void>((resolve) => gates.push(resolve));
+            }
+            return Buffer.from(contents);
+        };
+
+        // The second walk is the newer scan's; hold it so that, if it runs alongside the
+        // older scan at all, it is still walking when the watcher's read lands.
+        let walks = 0;
+        let releaseNewerWalk: () => void;
+        const newerWalkHeld = new Promise<void>((resolve) => { releaseNewerWalk = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            walks++;
+            if (walks === 2) {
+                await newerWalkHeld;
+            }
+            return originalFindFiles(glob);
+        };
+
+        // The watcher's read W: first time this key has been seen, so only pendingReads
+        // knows of it.
+        const reading = index.forTesting.reindexOne(ghost);
+
+        // The older scan A picks W up from pendingReads, claims it, and holds in its own
+        // read of the key.
+        const scanA = index.forTesting.rescan();
+        await until(() => gates.length === 2);
+
+        // The newer scan B. Whether it walks now or waits for A is what is under test.
+        const scanB = index.forTesting.rescan();
+        const newerScanRanAlongside = walks === 2;
+
+        // W lands; A has claimed the key, so W discards its result.
+        gates[0]();
+        await reading;
+
+        // If B is walking alongside A, let it finish first, with no sight of the key.
+        releaseNewerWalk!();
+        if (newerScanRanAlongside) {
+            await scanB;
+        }
+
+        // A gets the only answer that says the file is there.
+        gates[1]();
+        await scanA;
+        await scanB;
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a newer scan discarded the only answer for a key the older one had claimed');
+    });
+
+});
+
+async function until(condition: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !condition(); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(condition(), 'timed out waiting for the schedule to reach the expected point');
+}
+
+function fixtureRoot(): vscode.Uri {
+    const folders = vscode.workspace.workspaceFolders;
+    assert.ok(folders && folders.length > 0, 'expected the fixture workspace to be open');
+    return folders[0].uri;
+}
+
 function fixtureUri(...segments: string[]): vscode.Uri {
     const folders = vscode.workspace.workspaceFolders;
     assert.ok(folders && folders.length > 0, 'expected the fixture workspace to be open');

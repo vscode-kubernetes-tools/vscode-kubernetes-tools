@@ -59,7 +59,15 @@ const pendingReads = new Map<string, number>();
 // about a kustomization takes a new token; only the newest token may write.
 const generations = new Map<string, number>();
 
-let rescanGeneration = 0;
+// Scans run one at a time. A scan claims every key it reads, which invalidates any
+// single-file read already in flight for that key, so the scan's own answer is then the
+// only one there is. Were a newer scan able to overtake it, that answer would be thrown
+// away -- and the newer scan's walk need not return the key at all, so nothing would
+// answer for it. Instead a rescan asked for while one is running waits for it and then
+// runs once, for every caller that asked in the meantime: it starts from what the earlier
+// scan committed, so it has nothing to undo.
+let runningScan: Promise<void> | undefined;
+let queuedScan: Promise<void> | undefined;
 
 let allPatchPaths = new Set<string>();
 
@@ -155,13 +163,23 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
     await rescan();
 }
 
-async function rescan(): Promise<void> {
-    const generation = ++rescanGeneration;
-
-    const kustomizations = await forTesting.findFiles(KUSTOMIZATION_GLOB);
-    if (generation !== rescanGeneration) {
-        return;  // another rescan started while we were walking the workspace
+function rescan(): Promise<void> {
+    if (!runningScan) {
+        runningScan = scan().finally(() => { runningScan = undefined; });
+        return runningScan;
     }
+    if (!queuedScan) {
+        const next = () => {
+            queuedScan = undefined;
+            return rescan();
+        };
+        queuedScan = runningScan.then(next, next);
+    }
+    return queuedScan;
+}
+
+async function scan(): Promise<void> {
+    const kustomizations = await forTesting.findFiles(KUSTOMIZATION_GLOB);
 
     // What this scan will decide. The walk's results are a snapshot, and by the time it
     // returns that snapshot has already aged: an entry may have been published while we
@@ -171,6 +189,13 @@ async function rescan(): Promise<void> {
     // results answer. So they join the scan's scope and are read like any other key.
     // Reading is the whole answer: paths mean it is there, nothing means it is not, and
     // the commit below does not care which of the two put a key in scope.
+    //
+    // With one exception, which is a key outside every current workspace folder. The walk
+    // only covers those folders, so such a key is one whose folder has been closed, and the
+    // file being readable says nothing about whether we should still trust it: the folder
+    // is no longer watched, and what it names would sit in the global suppression set for
+    // the rest of the session. It is claimed like the rest, so that a read in flight for
+    // it cannot publish, but it is not read: it is committed as absent.
     const scope = new Map<string, vscode.Uri>();
     for (const uri of kustomizations) {
         scope.set(normalisePath(uri.fsPath), uri);
@@ -195,20 +220,19 @@ async function rescan(): Promise<void> {
         claimed.set(key, token);
     }
 
-    // Read into a private map: nothing reaches the index until every read is done, so a
-    // scan that turns out to be stale writes nothing at all, and the index is never left
-    // empty or half-populated while we work.
+    // Read into a private map: nothing reaches the index until every read is done, so the
+    // index is never left empty or half-populated while we work.
+    const roots = currentRoots();
     const scanned = new Map<string, readonly string[]>();
     await Promise.all(Array.from(scope, async ([key, uri]) => {
+        if (!isUnderARoot(key, roots)) {
+            return;
+        }
         const paths = await readPatchPaths(uri);
         if (paths) {
             scanned.set(key, paths);
         }
     }));
-
-    if (generation !== rescanGeneration) {
-        return;  // superseded while we were reading; the newer scan owns the answer
-    }
 
     // Commit synchronously, skipping anything a newer read has claimed in the meantime.
     // A key that appeared after the claim above is not in scope at all, so the watcher's
@@ -241,7 +265,9 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
     pendingReads.set(key, generation);
     let paths: readonly string[] | undefined;
     try {
-        paths = await readPatchPaths(uri);
+        // The watcher only reports files under the open folders, so this is a backstop,
+        // for the same reason the scan has it: a key outside them is not ours to index.
+        paths = isUnderARoot(key, currentRoots()) ? await readPatchPaths(uri) : undefined;
     } finally {
         // Only if no later read has taken the key over: that one is still in flight and
         // still needs a scan to be able to find it.
@@ -260,14 +286,28 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
     }
 }
 
+// The open workspace folders, as normalised keys. Only file-scheme folders: the index
+// itself only ever holds file paths.
+function currentRoots(): readonly string[] {
+    return (forTesting.workspaceFolders() ?? [])
+        .filter((folder) => folder.uri.scheme === 'file')
+        .map((folder) => normalisePath(folder.uri.fsPath));
+}
+
+function isUnderARoot(key: string, roots: readonly string[]): boolean {
+    return roots.some((root) => isAtOrUnder(key, root));
+}
+
 // The seams, and the only ones in this file. The interleavings that need covering are
 // owned by watcher and search timing -- a read in flight across a reconciling scan, and a
 // watcher event landing while the workspace walk is still going -- so a test cannot reach
-// them without holding a read or the walk open itself. Production always uses the
-// defaults below.
+// them without holding a read or the walk open itself -- and a closed workspace folder,
+// which a test cannot close without closing the fixture workspace with it. Production
+// always uses the defaults below.
 export const forTesting = {
     readFile: (uri: vscode.Uri): Thenable<Uint8Array> => vscode.workspace.fs.readFile(uri),
     findFiles: (glob: string): Thenable<vscode.Uri[]> => vscode.workspace.findFiles(glob),
+    workspaceFolders: (): readonly vscode.WorkspaceFolder[] | undefined => vscode.workspace.workspaceFolders,
     reindexOne: (uri: vscode.Uri): Promise<void> => reindexOne(uri),
     rescan: (): Promise<void> => rescan(),
 };
