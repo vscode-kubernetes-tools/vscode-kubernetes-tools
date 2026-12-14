@@ -49,6 +49,733 @@ suite("Kustomize patch index against a workspace", () => {
 
 });
 
+// A kustomization that exists only as a path: findFiles never returns it, which is what
+// puts it outside the scan's scope. The read is supplied by the stub below.
+const GHOST_KUSTOMIZATION = ['ghost', 'kustomization.yaml'];
+const GHOST_PATCH = ['ghost', 'patch.yaml'];
+
+// Holds open the next `count` reads of `target`, and passes every other read straight
+// through -- including a later read of `target` itself. The reads being held open are the
+// watcher's; a reconciling scan now reads the keys it has not accounted for, so it reads
+// this file too, and holding that read as well would leave the scan unable to finish.
+function holdNextReads(target: vscode.Uri, count: number, contents: string): Array<() => void> {
+    const gates: Array<() => void> = [];
+    let remaining = count;
+    const passThrough = index.forTesting.readFile;
+    index.forTesting.readFile = async (uri: vscode.Uri) => {
+        if (uri.fsPath !== target.fsPath || remaining <= 0) {
+            return passThrough(uri);
+        }
+        remaining--;
+        await new Promise<void>((resolve) => gates.push(resolve));
+        return Buffer.from(contents);
+    };
+    return gates;
+}
+
+// The race Tatsinnit reported on #2009: a first-time watcher read is still in flight when
+// a reconciling scan runs. The key is not in patchesByKustomization yet, so the scan never
+// saw it, never claimed a token for it, and the read publishes afterwards -- paths the
+// workspace no longer has any file for.
+//
+// Reproduced here by holding the read open across the scan rather than by removing a
+// workspace folder, which needs timing the test cannot control. The mechanic is the same:
+// what matters is that the scan does not know about the pending read.
+suite("Kustomize patch index, pending read against a rescan", () => {
+
+    const original = index.forTesting.readFile;
+
+    // Reads here publish entries for a kustomization that is not on disk, so the index is
+    // put back to what the filesystem says between tests: a leftover ghost entry would
+    // give a later test a reconciling scan that prunes the key for an unrelated reason,
+    // and the pending-read bookkeeping under test would never be exercised.
+    teardown(async () => {
+        index.forTesting.readFile = original;
+        await index.forTesting.rescan();
+    });
+
+    test("...discards a read the reconciling scan did not know about", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const gates = holdNextReads(ghost, 1, 'patches:\n  - path: patch.yaml\n');
+
+        // Starts the read and claims a token, but publishes nothing yet.
+        const reading = index.forTesting.reindexOne(ghost);
+
+        // A scan that does not find the ghost: it is not on disk, so findFiles cannot
+        // return it, exactly as if its folder had gone. Its own read of the key fails for
+        // the same reason, which is the answer that the key is no longer there.
+        await index.forTesting.rescan();
+
+        gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a read the scan did not know about published after it');
+    });
+
+    test("...keeps tracking an overlapping read when an earlier one for the same key finishes", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const gates = holdNextReads(ghost, 2, 'patches:\n  - path: patch.yaml\n');
+
+        // Two reads of the same kustomization, overlapping -- two edits in quick
+        // succession give the watcher exactly this. Each runs synchronously as far as the
+        // held read, so both are in flight here.
+        const readA = index.forTesting.reindexOne(ghost);
+        const readB = index.forTesting.reindexOne(ghost);
+        assert.strictEqual(2, gates.length, 'expected both reads to be in flight');
+
+        // The older read lands first. Its own generation guard discards its result; what
+        // matters is whether it also drops the tracking the still-pending read needs.
+        gates[0]();
+        await readA;
+
+        // A scan that does not find the ghost, as before.
+        await index.forTesting.rescan();
+
+        gates[1]();
+        await readB;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'an earlier read dropped the tracking the scan needed to invalidate a later one');
+    });
+
+    test("...still indexes a read that no scan overtook", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        index.forTesting.readFile = async (uri: vscode.Uri) =>
+            uri.fsPath === ghost.fsPath
+                ? Buffer.from('patches:\n  - path: patch.yaml\n')
+                : original(uri);
+
+        await index.forTesting.reindexOne(ghost);
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'the guard rejected a read nothing superseded');
+    });
+
+});
+
+// The findFiles() await is its own boundary, and the two schedules below sit on either
+// side of it. Both are a key the walk did not return while a read for it was in play, and
+// timing alone does not separate them: what does is whether the file is there now. The
+// walk's results are a snapshot that has already aged by the time the scan commits, so a
+// key it did not return is a question the scan has to ask again rather than answer from
+// that snapshot.
+suite("Kustomize patch index, the findFiles boundary", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    // A kustomization that went with its directory: the file is gone, and a file-level
+    // glob never saw it go (microsoft/vscode#60813), which is why a scan reconciles at all.
+    test("...prunes a read that landed while the walk was still going", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const gates = holdNextReads(ghost, 1, 'patches:\n  - path: patch.yaml\n');
+        let releaseWalk: () => void;
+        const walkHeld = new Promise<void>((resolve) => { releaseWalk = resolve; });
+
+        index.forTesting.findFiles = async (glob: string) => {
+            await walkHeld;
+            return originalFindFiles(glob);  // the ghost is not on disk, so never returned
+        };
+
+        const reading = index.forTesting.reindexOne(ghost);
+        const scanning = index.forTesting.rescan();  // started, then waiting on the walk
+
+        // The read lands mid-walk: it publishes, and clears its own pending marker, before
+        // the scan has reached the point where it decides anything.
+        gates[0]();
+        await reading;
+
+        releaseWalk!();
+        await scanning;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a read that landed mid-walk left paths for a kustomization the scan did not find');
+    });
+
+    // The mirror: the file is there, the walk just passed its directory before it existed.
+    // The scan has no result for it and must leave the watcher's read alone.
+    test("...keeps a read for a file the walk missed but that is on disk", async function () {
+        this.timeout(20000);
+
+        const missed = fixtureUri('extensionless', 'Kustomization');
+        const contents = Buffer.from(await originalReadFile(missed)).toString('utf8');
+        const gates = holdNextReads(missed, 1, contents);
+        let releaseWalk: () => void;
+        const walkHeld = new Promise<void>((resolve) => { releaseWalk = resolve; });
+
+        index.forTesting.findFiles = async (glob: string) => {
+            await walkHeld;
+            const all = await originalFindFiles(glob);
+            return all.filter((uri) => uri.fsPath !== missed.fsPath);
+        };
+
+        const scanning = index.forTesting.rescan();   // started, waiting on the walk
+        const reading = index.forTesting.reindexOne(missed);  // the create the walk missed
+
+        // The walk finishes and the scan claims, with this read still in flight.
+        releaseWalk!();
+        await scanning;
+
+        gates[0]();
+        await reading;
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('extensionless', 'patch-service.yaml')),
+            'the scan discarded a read for a file it had no result for');
+    });
+
+});
+
+// Which keys a scan may treat as present. findFiles answers only for the current workspace
+// folders, so a key it omits is either a file the walk's snapshot missed, which has to be
+// read again, or a file under a folder that is no longer open, which must not be: that
+// folder is neither trusted nor watched any more, and its patch paths would otherwise stay
+// in the global suppression set for the rest of the session.
+suite("Kustomize patch index, keys the walk omitted", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+    const originalWorkspaceFolders = index.forTesting.workspaceFolders;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+    });
+
+    test("...drops a kustomization whose workspace folder was removed, though it is still readable", async function () {
+        this.timeout(20000);
+
+        // A second root, open at first. It need not exist on disk: the reads are stubbed,
+        // and always succeed, because the file is still there -- only the folder was closed.
+        const removedRoot = vscode.Uri.file(path.join(path.dirname(fixtureRoot().fsPath), 'removed-root'));
+        const kustomization = vscode.Uri.joinPath(removedRoot, 'kustomization.yaml');
+        const patch = vscode.Uri.joinPath(removedRoot, 'patch.yaml');
+
+        index.forTesting.readFile = async (uri: vscode.Uri) =>
+            uri.fsPath === kustomization.fsPath
+                ? Buffer.from('patches:\n  - path: patch.yaml\n')
+                : originalReadFile(uri);
+        index.forTesting.workspaceFolders = () => [
+            ...(originalWorkspaceFolders() ?? []),
+            { uri: removedRoot, name: 'removed-root', index: 1 },
+        ];
+
+        await index.forTesting.reindexOne(kustomization);
+        assert.strictEqual(true, index.isKustomizePatch(patch),
+            'expected the kustomization to be indexed while its folder was open');
+
+        // The folder is closed; the scan that follows does not walk it.
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+
+        assert.strictEqual(false, index.isKustomizePatch(patch),
+            'a kustomization under a removed workspace folder stayed indexed');
+    });
+
+    test("...keeps an indexed kustomization in the workspace that the walk's snapshot missed", async function () {
+        this.timeout(20000);
+
+        const missed = fixtureUri('extensionless', 'Kustomization');
+        index.forTesting.findFiles = async (glob: string) =>
+            (await originalFindFiles(glob)).filter((uri) => uri.fsPath !== missed.fsPath);
+
+        await index.forTesting.rescan();
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('extensionless', 'patch-service.yaml')),
+            'the scan dropped a file in the workspace only because the walk did not return it');
+    });
+
+});
+
+// Two rescans that overlap. Each claims what it reads, so if the newer one can supersede
+// the older after the older has claimed a key, the older one's answer is thrown away while
+// the read it invalidated is already gone -- and the newer scan, whose walk omitted the
+// key, never asks about it at all.
+suite("Kustomize patch index, overlapping rescans", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    test("...does not lose a first-time key the older scan claimed from a pending read", async function () {
+        this.timeout(20000);
+
+        // A file that exists as far as reads are concerned, but that no walk returns: it
+        // was created after the walk passed its directory.
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const contents = 'patches:\n  - path: patch.yaml\n';
+        const gates: Array<() => void> = [];
+        let held = 2;  // the watcher's read, then the older scan's
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (uri.fsPath !== ghost.fsPath) {
+                return originalReadFile(uri);
+            }
+            if (held > 0) {
+                held--;
+                await new Promise<void>((resolve) => gates.push(resolve));
+            }
+            return Buffer.from(contents);
+        };
+
+        // The second walk is the newer scan's; hold it so that, if it runs alongside the
+        // older scan at all, it is still walking when the watcher's read lands.
+        let walks = 0;
+        let releaseNewerWalk: () => void;
+        const newerWalkHeld = new Promise<void>((resolve) => { releaseNewerWalk = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            walks++;
+            if (walks === 2) {
+                await newerWalkHeld;
+            }
+            return originalFindFiles(glob);
+        };
+
+        // The watcher's read W: first time this key has been seen, so only pendingReads
+        // knows of it.
+        const reading = index.forTesting.reindexOne(ghost);
+
+        // The older scan A picks W up from pendingReads, claims it, and holds in its own
+        // read of the key.
+        const scanA = index.forTesting.rescan();
+        await until(() => gates.length === 2);
+
+        // The newer scan B. Whether it walks now or waits for A is what is under test.
+        const scanB = index.forTesting.rescan();
+        const newerScanRanAlongside = walks === 2;
+
+        // W lands; A has claimed the key, so W discards its result.
+        gates[0]();
+        await reading;
+
+        // If B is walking alongside A, let it finish first, with no sight of the key.
+        releaseNewerWalk!();
+        if (newerScanRanAlongside) {
+            await scanB;
+        }
+
+        // A gets the only answer that says the file is there.
+        gates[1]();
+        await scanA;
+        await scanB;
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a newer scan discarded the only answer for a key the older one had claimed');
+    });
+
+});
+
+// A kustomization whose reads can be held open, and whose directory can be deleted. A held
+// read returns the file's contents regardless: those are bytes obtained before the delete,
+// which is exactly what makes a read that lands afterwards stale. Every read that starts
+// after the delete fails, as it would on disk.
+function deletableKustomization(target: vscode.Uri, contents: string) {
+    const gates: Array<() => void> = [];
+    let toHold = 0;
+    let deleted = false;
+    const passThrough = index.forTesting.readFile;
+    index.forTesting.readFile = async (uri: vscode.Uri) => {
+        if (uri.fsPath !== target.fsPath) {
+            return passThrough(uri);
+        }
+        if (toHold > 0) {
+            toHold--;
+            await new Promise<void>((resolve) => gates.push(resolve));
+            return Buffer.from(contents);
+        }
+        if (deleted) {
+            throw vscode.FileSystemError.FileNotFound(uri);
+        }
+        return Buffer.from(contents);
+    };
+    return {
+        gates,
+        holdNext: (count: number) => { toHold += count; },
+        delete: () => { deleted = true; },
+        isDeleted: () => deleted,
+    };
+}
+
+// The directory-operation gate. VS Code reports a folder delete or rename and not the
+// files inside it, so the gate decides from the path alone whether a kustomization could
+// have gone with it. A key it cannot see gets no rescan, and nothing else comes for it.
+// That includes keys that are in play but not published yet: a first read still in
+// flight, and a key a scan has found but not committed.
+suite("Kustomize patch index, a folder delete or rename against keys not yet published", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    test("...reconciles a delete of the parent folder while a first read is in flight", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+
+        // The watcher's read of a newly created kustomization, holding bytes it got before
+        // the folder went.
+        const reading = index.forTesting.reindexOne(ghost);
+        assert.strictEqual(1, file.gates.length, 'expected the first read to be in flight');
+
+        file.delete();
+        await index.forTesting.filesDeleted([fixtureUri('ghost')]);
+
+        file.gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a first read that landed after its folder was deleted stayed indexed');
+    });
+
+    test("...reconciles a rename of the parent folder while a first read is in flight", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+
+        const reading = index.forTesting.reindexOne(ghost);
+
+        // Nothing is at the old path any more; the new one is the watcher's to report.
+        file.delete();
+        await index.forTesting.filesRenamed([{ oldUri: fixtureUri('ghost') }]);
+
+        file.gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a first read that landed after its folder was renamed stayed indexed');
+    });
+
+    test("...reconciles a delete of the parent folder while a scan is reading a key it found for the first time", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+
+        // The walk finds the ghost until it is deleted.
+        index.forTesting.findFiles = async (glob: string) => {
+            const all = await originalFindFiles(glob);
+            return file.isDeleted() ? all : [...all, ghost];
+        };
+
+        // The scan's read of the ghost is held: the key is in its private scope only.
+        const scanning = index.forTesting.rescan();
+        await until(() => file.gates.length === 1);
+
+        file.delete();
+        const deleting = index.forTesting.filesDeleted([fixtureUri('ghost')]);
+
+        file.gates[0]();
+        await scanning;
+        await deleting;
+
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a key the scan had found but not committed stayed indexed after its folder was deleted');
+    });
+
+});
+
+// The production callbacks for these events do not await the rescan they ask for, so the
+// delete has to take effect before that scan does anything: the scan may queue, stall in
+// its walk, or fail outright, and none of that may leave the deleted kustomization's
+// patch paths indexed.
+suite("Kustomize patch index, a folder delete or rename before its rescan finishes", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    // Holds every walk from here on until it is told to fail.
+    function failWalks() {
+        let fail: () => void;
+        const failed = new Promise<never>((_, reject) => {
+            fail = () => reject(new Error('walk failed'));
+        });
+        failed.catch(() => undefined);  // observed by each walk below, not here
+        index.forTesting.findFiles = () => failed;
+        return { fail: () => fail() };
+    }
+
+    test("...keeps a delete in force while its rescan is held, and after the rescan fails", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+        const reading = index.forTesting.reindexOne(ghost);
+
+        const walks = failWalks();
+        file.delete();
+        // Not awaited, as in production.
+        const deleting = index.forTesting.filesDeleted([fixtureUri('ghost')]);
+
+        // The first read lands while the rescan is still walking.
+        try {
+            file.gates[0]();
+            await reading;
+            assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+                'a first read published a deleted kustomization while its rescan was still walking');
+        } finally {
+            walks.fail();
+            await deleting.catch(() => undefined);
+        }
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a deleted kustomization stayed indexed because its rescan failed');
+    });
+
+    test("...drops an indexed kustomization as soon as its folder is renamed, whether or not the rescan succeeds", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        await index.forTesting.reindexOne(ghost);
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'expected the kustomization to be indexed before the rename');
+
+        const walks = failWalks();
+        file.delete();
+        const renaming = index.forTesting.filesRenamed([{ oldUri: fixtureUri('ghost') }]);
+
+        try {
+            assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+                'a renamed folder\'s kustomization stayed indexed until its rescan finished');
+        } finally {
+            walks.fail();
+            await renaming.catch(() => undefined);
+        }
+    });
+
+});
+
+// Keys are for comparison and URIs are for I/O. On Windows a key is the path lower-cased,
+// but a directory there can be case-sensitive (per-directory NTFS case sensitivity, or a
+// case-sensitive share), and the lower-cased path then names nothing. A scan rereading a
+// key it was not given a URI for has to use the URI the key came from.
+//
+// Windows key normalisation is switched on through the seam, so this runs on every
+// platform; the filesystem is modelled as case-sensitive by the read stub.
+suite("Kustomize patch index, paths whose case matters", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalCaseInsensitive = index.forTesting.pathsAreCaseInsensitive;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.pathsAreCaseInsensitive = originalCaseInsensitive;
+        // Keys taken while keys were lower-cased are not under the real-case roots, so a
+        // folder-change pass prunes them, and then rescans.
+        await index.forTesting.workspaceFoldersChanged();
+    });
+
+    test("...rereads a pending key through the URI it came from, not one rebuilt from the key", async function () {
+        this.timeout(20000);
+
+        index.forTesting.pathsAreCaseInsensitive = () => true;
+
+        const kustomization = fixtureUri('CaseSensitive', 'Kustomization');
+        const patch = fixtureUri('CaseSensitive', 'patch.yaml');
+        const contents = 'patches:\n  - path: patch.yaml\n';
+        const gates: Array<() => void> = [];
+        let held = 1;  // the watcher's read
+        const passThrough = index.forTesting.readFile;
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (uri.fsPath.toLowerCase() !== kustomization.fsPath.toLowerCase()) {
+                return passThrough(uri);
+            }
+            // A case-sensitive directory: only the exact spelling names the file.
+            if (uri.fsPath !== kustomization.fsPath) {
+                throw vscode.FileSystemError.FileNotFound(uri);
+            }
+            if (held > 0) {
+                held--;
+                await new Promise<void>((resolve) => gates.push(resolve));
+            }
+            return Buffer.from(contents);
+        };
+
+        // The watcher's read is pending; the walk does not return the file (it is not on
+        // disk), so the scan has only the key to go on.
+        const reading = index.forTesting.reindexOne(kustomization);
+        await index.forTesting.rescan();
+        gates[0]();
+        await reading;
+
+        assert.strictEqual(true, index.isKustomizePatch(patch),
+            'the scan reread the key through a lower-cased path and discarded a valid kustomization');
+    });
+
+});
+
+// A workspace folder removed while something is reading under it. Whatever decided the
+// key belonged to an open folder decided it before the removal, so the decision has to be
+// made again at the moment of publishing, and the removal itself must not wait on a scan
+// to take effect.
+suite("Kustomize patch index, a workspace folder removed mid-read", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+    const originalWorkspaceFolders = index.forTesting.workspaceFolders;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+    });
+
+    // A second root, as in the removed-root test above. Its kustomization stays readable
+    // throughout: only the folder is closed.
+    function withExtraRoot(name: string) {
+        const root = vscode.Uri.file(path.join(path.dirname(fixtureRoot().fsPath), name));
+        const kustomization = vscode.Uri.joinPath(root, 'kustomization.yaml');
+        const patch = vscode.Uri.joinPath(root, 'patch.yaml');
+        const file = deletableKustomization(kustomization, 'patches:\n  - path: patch.yaml\n');
+        const open = () => {
+            index.forTesting.workspaceFolders = () => [
+                ...(originalWorkspaceFolders() ?? []),
+                { uri: root, name, index: 1 },
+            ];
+        };
+        const close = () => { index.forTesting.workspaceFolders = originalWorkspaceFolders; };
+        return { kustomization, patch, file, open, close };
+    }
+
+    // Holds the walk of every scan after the first `passed`, until released.
+    function holdWalksAfter(passed: number) {
+        let walks = 0;
+        let release: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            walks++;
+            if (walks > passed) {
+                await held;
+            }
+            return originalFindFiles(glob);
+        };
+        return { release: () => release() };
+    }
+
+    test("...does not let a scan reading under the removed folder publish it", async function () {
+        this.timeout(20000);
+
+        const extra = withExtraRoot('removed-mid-scan');
+        extra.open();
+        await index.forTesting.reindexOne(extra.kustomization);
+        assert.strictEqual(true, index.isKustomizePatch(extra.patch),
+            'expected the kustomization to be indexed while its folder was open');
+
+        // Scan A reads the key while the folder is still open, and is held there.
+        extra.file.holdNext(1);
+        const walks = holdWalksAfter(1);
+        const scanA = index.forTesting.rescan();
+        await until(() => extra.file.gates.length === 1);
+
+        // The folder closes; its reconciling scan queues behind A and is held in its walk.
+        extra.close();
+        const removal = index.forTesting.rescan();
+
+        try {
+            extra.file.gates[0]();
+            await scanA;
+
+            assert.strictEqual(false, index.isKustomizePatch(extra.patch),
+                'a scan that started before the folder was removed published it afterwards');
+        } finally {
+            walks.release();
+            await removal;
+        }
+    });
+
+    test("...does not let a watcher read under the removed folder publish it", async function () {
+        this.timeout(20000);
+
+        const extra = withExtraRoot('removed-mid-read');
+        extra.open();
+        extra.file.holdNext(1);
+        const reading = index.forTesting.reindexOne(extra.kustomization);
+
+        // No scan at all here: the read is the only thing in play when the folder closes.
+        extra.close();
+        extra.file.gates[0]();
+        await reading;
+
+        assert.strictEqual(false, index.isKustomizePatch(extra.patch),
+            'a read that started before the folder was removed published it afterwards');
+    });
+
+    test("...drops the removed folder's entries without waiting for a scan", async function () {
+        this.timeout(20000);
+
+        const extra = withExtraRoot('removed-before-scan');
+        extra.open();
+        await index.forTesting.reindexOne(extra.kustomization);
+        assert.strictEqual(true, index.isKustomizePatch(extra.patch),
+            'expected the kustomization to be indexed while its folder was open');
+
+        // Every walk from here on is held, so no scan can finish: whatever happens has to
+        // happen in the folder-change handler itself.
+        const walks = holdWalksAfter(0);
+        extra.close();
+        const changed = index.forTesting.workspaceFoldersChanged();
+
+        try {
+            assert.strictEqual(false, index.isKustomizePatch(extra.patch),
+                'the removed folder stayed indexed until a scan could finish');
+        } finally {
+            walks.release();
+            await changed;
+        }
+    });
+
+});
+
+async function until(condition: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !condition(); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(condition(), 'timed out waiting for the schedule to reach the expected point');
+}
+
+function fixtureRoot(): vscode.Uri {
+    const folders = vscode.workspace.workspaceFolders;
+    assert.ok(folders && folders.length > 0, 'expected the fixture workspace to be open');
+    return folders[0].uri;
+}
+
 function fixtureUri(...segments: string[]): vscode.Uri {
     const folders = vscode.workspace.workspaceFolders;
     assert.ok(folders && folders.length > 0, 'expected the fixture workspace to be open');
