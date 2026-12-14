@@ -39,7 +39,17 @@ const MAX_PATH_LENGTH = 4096;
 
 // Patch paths keyed by the kustomization that declared them, so that editing one
 // kustomization only re-indexes that file.
-const patchesByKustomization = new Map<string, readonly string[]>();
+//
+// A key is for comparison only: a normalised fsPath, which on Windows is lower-cased. It
+// is not a path to read. A directory there can be case-sensitive -- per-directory NTFS
+// case sensitivity, or a case-sensitive share -- and the lower-cased path then names
+// nothing. So each entry keeps the URI it was read through, and anything that has to read
+// the file again uses that.
+interface IndexEntry {
+    readonly uri: vscode.Uri;
+    readonly paths: readonly string[];
+}
+const patchesByKustomization = new Map<string, IndexEntry>();
 
 // Keys with a single-file read in flight, against the generation of the most recent such
 // read. A first read publishes nothing until it lands, so patchesByKustomization does not
@@ -51,8 +61,12 @@ const patchesByKustomization = new Map<string, readonly string[]>();
 // The generation is what makes this safe when reads for one key overlap: a bare set has a
 // single entry for the key, so the first read to finish would clear the tracking the ones
 // still in flight depend on. Only the read that owns the entry removes it, which is always
-// the last one to have started.
-const pendingReads = new Map<string, number>();
+// the last one to have started. It keeps the read's URI, for the same reason as the index.
+interface PendingRead {
+    readonly generation: number;
+    readonly uri: vscode.Uri;
+}
+const pendingReads = new Map<string, PendingRead>();
 
 // Reads are asynchronous and can overlap, so a slow read of an earlier revision could
 // otherwise finish last and republish stale paths. Every attempt to change what we know
@@ -92,19 +106,16 @@ export function isKustomizePatch(uri: vscode.Uri): boolean {
     return allPatchPaths.has(normalisePath(uri.fsPath));
 }
 
-// Whether a folder operation reaches any kustomization we might publish: not only the
-// ones already indexed, but a first read still in flight and a key the running scan has
-// found but not committed. Either of those can land after the folder has gone, with bytes
-// read before it went, and nothing else would come back for it -- the watcher does not
-// report the files inside a deleted folder.
-function coversAKeyInPlay(uri: vscode.Uri): boolean {
-    if (uri.scheme !== 'file') {
-        return false;
-    }
-    const target = normalisePath(uri.fsPath);
-    return keysInPlay().some((key) => isAtOrUnder(key, target));
+// Whether a folder operation at `target` takes the kustomization `key` with it.
+function covers(target: vscode.Uri, key: string): boolean {
+    return target.scheme === 'file' && isAtOrUnder(key, normalisePath(target.fsPath));
 }
 
+// Every kustomization we might publish: not only the ones already indexed, but a first
+// read still in flight and a key the running scan has found but not committed. Either of
+// those can land after its folder has gone, with bytes read before it went, and nothing
+// else would come back for it -- the watcher does not report the files inside a deleted
+// folder. So a folder operation, or a folder closing, has to reach all three.
 function keysInPlay(): string[] {
     return [...patchesByKustomization.keys(), ...pendingReads.keys(), ...scanningKeys];
 }
@@ -164,14 +175,33 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
 // drive the same gate production does. Each returns the rescan it asked for, if any.
 
 function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
-    return files.some(coversAKeyInPlay) ? rescan() : Promise.resolve();
+    return dropKeysUnder(files);
 }
 
 // Only the old side is worth testing: a rename cannot bring in a kustomization from
 // outside the workspace, so anything newly relevant was already indexed under its
 // previous path.
 function filesRenamed(files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> {
-    return files.some((file) => coversAKeyInPlay(file.oldUri)) ? rescan() : Promise.resolve();
+    return dropKeysUnder(files.map((file) => file.oldUri));
+}
+
+// Nothing is at the old paths any more, so every key under them goes now, before the
+// reconciling scan: the callbacks above do not wait for that scan, and it may queue, stall
+// in its walk, or fail. Each key also takes a token, so a read or a scan in flight for it
+// stands aside instead of publishing bytes it read before the folder went. The scan still
+// runs, for whatever a rename moved to its new path -- the watcher reports the folder, not
+// the files in it, so that is how they are found.
+function dropKeysUnder(targets: readonly vscode.Uri[]): Promise<void> {
+    const covered = keysInPlay().filter((key) => targets.some((target) => covers(target, key)));
+    if (covered.length === 0) {
+        return Promise.resolve();
+    }
+    for (const key of covered) {
+        generations.set(key, nextGeneration(key));
+        patchesByKustomization.delete(key);
+    }
+    republish();
+    return rescan();
 }
 
 // A removed folder's entries go at once rather than when the reconciling scan gets to
@@ -231,11 +261,16 @@ async function scan(): Promise<void> {
     for (const uri of kustomizations) {
         scope.set(normalisePath(uri.fsPath), uri);
     }
-    for (const key of [...patchesByKustomization.keys(), ...pendingReads.keys()]) {
+    // Each through the URI it was last read through, never one rebuilt from the key: see
+    // the note on IndexEntry. A pending read is the newer of the two, so it goes first.
+    for (const [key, pending] of pendingReads) {
         if (!scope.has(key)) {
-            // The key is a normalised fsPath, which on Windows is lower-cased -- it names
-            // the same file there, where paths are not case-sensitive.
-            scope.set(key, vscode.Uri.file(key));
+            scope.set(key, pending.uri);
+        }
+    }
+    for (const [key, entry] of patchesByKustomization) {
+        if (!scope.has(key)) {
+            scope.set(key, entry.uri);
         }
     }
 
@@ -288,7 +323,7 @@ async function readAndCommit(scope: ReadonlyMap<string, vscode.Uri>, claimed: Re
         }
         const paths = isUnderARoot(key, rootsNow) ? scanned.get(key) : undefined;
         if (paths) {
-            patchesByKustomization.set(key, paths);
+            patchesByKustomization.set(key, { uri: scope.get(key)!, paths });
         } else {
             patchesByKustomization.delete(key);
         }
@@ -307,7 +342,7 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
     const generation = nextGeneration(key);
     generations.set(key, generation);
 
-    pendingReads.set(key, generation);
+    pendingReads.set(key, { generation, uri });
     let paths: readonly string[] | undefined;
     try {
         // The watcher only reports files under the open folders, so this is a backstop,
@@ -316,7 +351,7 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
     } finally {
         // Only if no later read has taken the key over: that one is still in flight and
         // still needs a scan to be able to find it.
-        if (pendingReads.get(key) === generation) {
+        if (pendingReads.get(key)?.generation === generation) {
             pendingReads.delete(key);
         }
     }
@@ -330,7 +365,7 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
         paths = undefined;
     }
     if (paths) {
-        patchesByKustomization.set(key, paths);
+        patchesByKustomization.set(key, { uri, paths });
     } else {
         patchesByKustomization.delete(key);
     }
@@ -352,12 +387,14 @@ function isUnderARoot(key: string, roots: readonly string[]): boolean {
 // owned by watcher and search timing -- a read in flight across a reconciling scan, and a
 // watcher event landing while the workspace walk is still going -- so a test cannot reach
 // them without holding a read or the walk open itself -- and a closed workspace folder,
-// which a test cannot close without closing the fixture workspace with it. Production
-// always uses the defaults below.
+// which a test cannot close without closing the fixture workspace with it -- and Windows
+// path normalisation, which a test on another platform would otherwise never exercise.
+// Production always uses the defaults below.
 export const forTesting = {
     readFile: (uri: vscode.Uri): Thenable<Uint8Array> => vscode.workspace.fs.readFile(uri),
     findFiles: (glob: string): Thenable<vscode.Uri[]> => vscode.workspace.findFiles(glob),
     workspaceFolders: (): readonly vscode.WorkspaceFolder[] | undefined => vscode.workspace.workspaceFolders,
+    pathsAreCaseInsensitive: (): boolean => process.platform === 'win32',
     reindexOne: (uri: vscode.Uri): Promise<void> => reindexOne(uri),
     rescan: (): Promise<void> => rescan(),
     filesDeleted: (files: readonly vscode.Uri[]): Promise<void> => filesDeleted(files),
@@ -394,7 +431,7 @@ function nextGeneration(key: string): number {
 
 function republish(): void {
     const combined = new Set<string>();
-    for (const paths of patchesByKustomization.values()) {
+    for (const { paths } of patchesByKustomization.values()) {
         for (const p of paths) {
             combined.add(p);
         }
@@ -507,5 +544,5 @@ function isRemoteReference(entry: string): boolean {
 // case-insensitively there. Elsewhere paths are compared exactly: a case mismatch would
 // break kustomize itself on a case-sensitive filesystem, so it isn't ours to paper over.
 function normalisePath(fsPath: string): string {
-    return process.platform === 'win32' ? fsPath.toLowerCase() : fsPath;
+    return forTesting.pathsAreCaseInsensitive() ? fsPath.toLowerCase() : fsPath;
 }

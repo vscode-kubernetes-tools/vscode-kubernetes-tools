@@ -504,6 +504,142 @@ suite("Kustomize patch index, a folder delete or rename against keys not yet pub
 
 });
 
+// The production callbacks for these events do not await the rescan they ask for, so the
+// delete has to take effect before that scan does anything: the scan may queue, stall in
+// its walk, or fail outright, and none of that may leave the deleted kustomization's
+// patch paths indexed.
+suite("Kustomize patch index, a folder delete or rename before its rescan finishes", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    // Holds every walk from here on until it is told to fail.
+    function failWalks() {
+        let fail: () => void;
+        const failed = new Promise<never>((_, reject) => {
+            fail = () => reject(new Error('walk failed'));
+        });
+        failed.catch(() => undefined);  // observed by each walk below, not here
+        index.forTesting.findFiles = () => failed;
+        return { fail: () => fail() };
+    }
+
+    test("...keeps a delete in force while its rescan is held, and after the rescan fails", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        file.holdNext(1);
+        const reading = index.forTesting.reindexOne(ghost);
+
+        const walks = failWalks();
+        file.delete();
+        // Not awaited, as in production.
+        const deleting = index.forTesting.filesDeleted([fixtureUri('ghost')]);
+
+        // The first read lands while the rescan is still walking.
+        try {
+            file.gates[0]();
+            await reading;
+            assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+                'a first read published a deleted kustomization while its rescan was still walking');
+        } finally {
+            walks.fail();
+            await deleting.catch(() => undefined);
+        }
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'a deleted kustomization stayed indexed because its rescan failed');
+    });
+
+    test("...drops an indexed kustomization as soon as its folder is renamed, whether or not the rescan succeeds", async function () {
+        this.timeout(20000);
+
+        const ghost = fixtureUri(...GHOST_KUSTOMIZATION);
+        const file = deletableKustomization(ghost, 'patches:\n  - path: patch.yaml\n');
+        await index.forTesting.reindexOne(ghost);
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+            'expected the kustomization to be indexed before the rename');
+
+        const walks = failWalks();
+        file.delete();
+        const renaming = index.forTesting.filesRenamed([{ oldUri: fixtureUri('ghost') }]);
+
+        try {
+            assert.strictEqual(false, index.isKustomizePatch(fixtureUri(...GHOST_PATCH)),
+                'a renamed folder\'s kustomization stayed indexed until its rescan finished');
+        } finally {
+            walks.fail();
+            await renaming.catch(() => undefined);
+        }
+    });
+
+});
+
+// Keys are for comparison and URIs are for I/O. On Windows a key is the path lower-cased,
+// but a directory there can be case-sensitive (per-directory NTFS case sensitivity, or a
+// case-sensitive share), and the lower-cased path then names nothing. A scan rereading a
+// key it was not given a URI for has to use the URI the key came from.
+//
+// Windows key normalisation is switched on through the seam, so this runs on every
+// platform; the filesystem is modelled as case-sensitive by the read stub.
+suite("Kustomize patch index, paths whose case matters", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalCaseInsensitive = index.forTesting.pathsAreCaseInsensitive;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.pathsAreCaseInsensitive = originalCaseInsensitive;
+        // Keys taken while keys were lower-cased are not under the real-case roots, so a
+        // folder-change pass prunes them, and then rescans.
+        await index.forTesting.workspaceFoldersChanged();
+    });
+
+    test("...rereads a pending key through the URI it came from, not one rebuilt from the key", async function () {
+        this.timeout(20000);
+
+        index.forTesting.pathsAreCaseInsensitive = () => true;
+
+        const kustomization = fixtureUri('CaseSensitive', 'Kustomization');
+        const patch = fixtureUri('CaseSensitive', 'patch.yaml');
+        const contents = 'patches:\n  - path: patch.yaml\n';
+        const gates: Array<() => void> = [];
+        let held = 1;  // the watcher's read
+        const passThrough = index.forTesting.readFile;
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (uri.fsPath.toLowerCase() !== kustomization.fsPath.toLowerCase()) {
+                return passThrough(uri);
+            }
+            // A case-sensitive directory: only the exact spelling names the file.
+            if (uri.fsPath !== kustomization.fsPath) {
+                throw vscode.FileSystemError.FileNotFound(uri);
+            }
+            if (held > 0) {
+                held--;
+                await new Promise<void>((resolve) => gates.push(resolve));
+            }
+            return Buffer.from(contents);
+        };
+
+        // The watcher's read is pending; the walk does not return the file (it is not on
+        // disk), so the scan has only the key to go on.
+        const reading = index.forTesting.reindexOne(kustomization);
+        await index.forTesting.rescan();
+        gates[0]();
+        await reading;
+
+        assert.strictEqual(true, index.isKustomizePatch(patch),
+            'the scan reread the key through a lower-cased path and discarded a valid kustomization');
+    });
+
+});
+
 // A workspace folder removed while something is reading under it. Whatever decided the
 // key belonged to an open folder decided it before the removal, so the decision has to be
 // made again at the moment of publishing, and the removal itself must not wait on a scan
