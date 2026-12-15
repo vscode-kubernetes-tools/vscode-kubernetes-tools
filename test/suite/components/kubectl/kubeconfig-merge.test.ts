@@ -529,5 +529,114 @@ suite("Kubeconfig Merge", () => {
             const secondContent = fsNode.readFileSync(secondPath, 'utf8');
             assert.strictEqual(secondContent, '');
         });
+
+        test("ignores leading delimiter when selecting primary path", async () => {
+            const firstPath = path.join(tempDir, 'config1');
+            const secondPath = path.join(tempDir, 'config2');
+            fsNode.writeFileSync(firstPath, makeConfig({
+                clusterName: 'existing-cluster',
+                userName: 'existing-user',
+                contextName: 'existing-context'
+            }));
+
+            process.env['KUBECONFIG'] = `${path.delimiter}${firstPath}${path.delimiter}${secondPath}`;
+
+            await mergeToKubeconfig(makeConfig({
+                clusterName: 'new-cluster',
+                userName: 'new-user',
+                contextName: 'new-context'
+            }));
+
+            const result = readKubeconfig(firstPath);
+            assert.strictEqual(result.clusters.length, 2);
+            assert.ok(result.clusters.some((c: any) => c.name === 'new-cluster'));
+        });
+
+        test("reports error when KUBECONFIG contains only empty segments", async () => {
+            process.env['KUBECONFIG'] = `${path.delimiter}${path.delimiter}`;
+            const showError = vscode.window.showErrorMessage as sinon.SinonStub;
+
+            await mergeToKubeconfig(makeConfig({
+                clusterName: 'new-cluster',
+                userName: 'new-user',
+                contextName: 'new-context'
+            }));
+
+            sinon.assert.calledWithMatch(showError, /No kubeconfig path specified/);
+        });
+    });
+
+    suite("multi-context merge", () => {
+        test("merges all clusters, users, and contexts from multi-context YAML", async () => {
+            const kcPath = setupKubeconfig(makeConfig({
+                clusterName: 'existing-cluster',
+                userName: 'existing-user',
+                contextName: 'existing-context'
+            }));
+
+            const multiConfig = yaml.dump({
+                apiVersion: 'v1',
+                kind: 'Config',
+                clusters: [
+                    { name: 'cluster-a', cluster: { server: 'https://a.example.com' } },
+                    { name: 'cluster-b', cluster: { server: 'https://b.example.com' } }
+                ],
+                users: [
+                    { name: 'user-a', user: {} },
+                    { name: 'user-b', user: {} }
+                ],
+                contexts: [
+                    { name: 'ctx-a', context: { cluster: 'cluster-a', user: 'user-a' } },
+                    { name: 'ctx-b', context: { cluster: 'cluster-b', user: 'user-b' } }
+                ],
+                'current-context': 'ctx-b'
+            });
+
+            await mergeToKubeconfig(multiConfig);
+
+            const result = readKubeconfig(kcPath);
+            assert.deepStrictEqual(result.clusters.map((c: any) => c.name), ['existing-cluster', 'cluster-a', 'cluster-b']);
+            assert.deepStrictEqual(result.users.map((u: any) => u.name), ['existing-user', 'user-a', 'user-b']);
+            assert.deepStrictEqual(result.contexts.map((c: any) => c.name), ['existing-context', 'ctx-a', 'ctx-b']);
+        });
+
+        test("renames only colliding context tuple on Keep Both in multi-context YAML", async () => {
+            const kcPath = setupKubeconfig(makeConfig({
+                clusterName: 'shared-cluster',
+                userName: 'shared-user',
+                contextName: 'shared-ctx'
+            }));
+
+            sandbox.restore();
+            sandbox = sinon.createSandbox();
+            stubWarningMessage(sandbox, 'Keep Both');
+            sandbox.stub(vscode.window, 'showInformationMessage').resolves(undefined);
+
+            const multiConfig = yaml.dump({
+                apiVersion: 'v1',
+                kind: 'Config',
+                clusters: [
+                    { name: 'shared-cluster', cluster: { server: 'https://new-shared.example.com' } },
+                    { name: 'unique-cluster', cluster: { server: 'https://unique.example.com' } }
+                ],
+                users: [
+                    { name: 'shared-user', user: {} },
+                    { name: 'unique-user', user: {} }
+                ],
+                contexts: [
+                    { name: 'shared-ctx', context: { cluster: 'shared-cluster', user: 'shared-user' } },
+                    { name: 'unique-ctx', context: { cluster: 'unique-cluster', user: 'unique-user' } }
+                ]
+            });
+
+            await mergeToKubeconfig(multiConfig);
+
+            const result = readKubeconfig(kcPath);
+            assert.deepStrictEqual(result.clusters.map((c: any) => c.name), ['shared-cluster', 'shared-cluster (2)', 'unique-cluster']);
+            assert.deepStrictEqual(result.contexts.map((c: any) => c.name), ['shared-ctx', 'shared-ctx (2)', 'unique-ctx']);
+            const renamed = result.contexts.find((c: any) => c.name === 'shared-ctx (2)');
+            assert.strictEqual(renamed.context.cluster, 'shared-cluster (2)');
+            assert.strictEqual(renamed.context.user, 'shared-user (2)');
+        });
     });
 });

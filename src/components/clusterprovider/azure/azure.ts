@@ -5,7 +5,7 @@ import { ActionResult, fromShellJson, fromShellExitCodeAndStandardError, fromShe
 import { Errorable, failed } from '../../../errorable';
 import { compareVersions } from 'compare-versions';
 import { sleep } from '../../../sleep';
-import { getKubeconfigPath } from '../../kubectl/kubeconfig';
+import { getKubeconfigPath, getPrimaryKubeconfigFile } from '../../kubectl/kubeconfig';
 import { Dictionary } from '../../../utils/dictionary';
 import { azureCliHome, AzureCliContext, ensureAzureCliDirectory, executeAzureCli } from './azure-cli';
 import {
@@ -324,11 +324,7 @@ async function downloadKubectlCli(context: Context): Promise<any> {
 }
 
 async function getCredentials(context: Context, clusterName: string, clusterGroup: string, maxAttempts: number): Promise<any> {
-    const kubeconfigPath = getKubeconfigPath();
-    const fullPath = kubeconfigPath.pathType === "host" ? kubeconfigPath.hostPath : kubeconfigPath.wslPath;
-    // For multi-path KUBECONFIG, split and use the first path to write new credentials
-    const delimiter = kubeconfigPath.pathType === 'wsl' ? ':' : path.delimiter;
-    const kubeconfigFilePath = fullPath ? fullPath.split(delimiter).filter((file) => file.length > 0)[0] : undefined;
+    const kubeconfigFilePath = getPrimaryKubeconfigFile(getKubeconfigPath());
     const args = getCredentialsArgs(clusterName, clusterGroup, kubeconfigFilePath);
     let attempts = 0;
     while (true) {

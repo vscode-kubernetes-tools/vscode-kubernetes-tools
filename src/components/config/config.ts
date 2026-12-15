@@ -1,9 +1,10 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { Host } from '../../host';
 import { Shell, Platform } from '../../shell';
 import { Dictionary } from '../../utils/dictionary';
 import { getCacheExpirationDate } from '../clusterprovider/common/cacheinfo';
-import { interpolateVariables } from '../../utils/interpolation';
+import { expandHomePath, interpolateVariables } from '../../utils/interpolation';
 
 const EXTENSION_CONFIG_KEY = "vs-kubernetes";
 const KUBECONFIG_PATH_KEY = "vs-kubernetes.kubeconfig";
@@ -31,7 +32,7 @@ export async function setConfigValue(configKey: string, value: any): Promise<voi
 
 async function addValueToConfigAtScope(configKey: string, value: any, scope: vscode.ConfigurationTarget, valueAtScope: any, createIfNotExist: boolean): Promise<void> {
     if (!createIfNotExist) {
-        if (!valueAtScope || !(valueAtScope[configKey])) {
+        if (!valueAtScope || !Object.prototype.hasOwnProperty.call(valueAtScope, configKey)) {
             return;
         }
     }
@@ -44,52 +45,89 @@ async function addValueToConfigAtScope(configKey: string, value: any, scope: vsc
     await vscode.workspace.getConfiguration().update(EXTENSION_CONFIG_KEY, newValue, scope);
 }
 
-async function addValueToConfigArray(configKey: string, value: string): Promise<void> {
-    await atAllConfigScopes(addValueToConfigArrayAtScope, configKey, value);
+function resolveConfigKubeconfigValue(value: string, useWsl = getUseWsl()): string {
+    const interpolated = interpolateVariables(value) || '';
+    if (useWsl) {
+        return interpolated;
+    }
+    return interpolated.split(path.delimiter).map((segment) => expandHomePath(segment)).join(path.delimiter);
 }
 
-async function addValueToConfigArrayAtScope(configKey: string, value: string, scope: vscode.ConfigurationTarget, valueAtScope: any, createIfNotExist: boolean): Promise<void> {
+async function addKnownKubeconfigAtScope(configKey: string, value: string, scope: vscode.ConfigurationTarget, valueAtScope: any, createIfNotExist: boolean): Promise<void> {
     if (!createIfNotExist) {
-        if (!valueAtScope || !(valueAtScope[configKey])) {
+        if (!valueAtScope || !Object.prototype.hasOwnProperty.call(valueAtScope, configKey)) {
             return;
         }
     }
 
-    let newValue: any = {};
-    if (valueAtScope) {
-        newValue = Object.assign({}, valueAtScope);
+    const newValue: any = valueAtScope ? Object.assign({}, valueAtScope) : {};
+    const existing: unknown[] = Array.isArray(newValue[configKey]) ? newValue[configKey] : [];
+    const useWsl = getUseWsl();
+    const resolvedTarget = resolveConfigKubeconfigValue(value, useWsl);
+    const alreadyExists = existing.some((entry) =>
+        typeof entry === 'string' &&
+        (entry === value || (resolvedTarget.length > 0 && resolveConfigKubeconfigValue(entry, useWsl) === resolvedTarget))
+    );
+    if (alreadyExists) {
+        return;
     }
-    const arrayEntry: string[] = newValue[configKey] || [];
-    arrayEntry.push(value);
-    newValue[configKey] = arrayEntry;
+    newValue[configKey] = [...existing, value];
+    await vscode.workspace.getConfiguration().update(EXTENSION_CONFIG_KEY, newValue, scope);
+}
+
+async function removeKnownKubeconfigAtScope(configKey: string, value: string, scope: vscode.ConfigurationTarget, valueAtScope: any, _createIfNotExist: boolean): Promise<void> {
+    if (!valueAtScope || !Object.prototype.hasOwnProperty.call(valueAtScope, configKey)) {
+        return;
+    }
+
+    const existing = valueAtScope[configKey];
+    if (!Array.isArray(existing)) {
+        return;
+    }
+    const useWsl = getUseWsl();
+    const resolvedTarget = resolveConfigKubeconfigValue(value, useWsl);
+    const filtered = existing.filter((entry) =>
+        typeof entry !== 'string' ||
+        (entry !== value && (resolvedTarget.length === 0 || resolveConfigKubeconfigValue(entry, useWsl) !== resolvedTarget))
+    );
+    if (filtered.length === existing.length) {
+        return;
+    }
+    const newValue: any = Object.assign({}, valueAtScope);
+    newValue[configKey] = filtered;
     await vscode.workspace.getConfiguration().update(EXTENSION_CONFIG_KEY, newValue, scope);
 }
 
 type ConfigUpdater<T> = (configKey: string, value: T, scope: vscode.ConfigurationTarget, valueAtScope: any, createIfNotExist: boolean) => Promise<void>;
 
 async function atAllConfigScopes<T>(fn: ConfigUpdater<T>, configKey: string, value: T): Promise<void> {
-    const config = vscode.workspace.getConfiguration().inspect(EXTENSION_CONFIG_KEY)!;
-    await fn(configKey, value, vscode.ConfigurationTarget.Global, config.globalValue, true);
-    await fn(configKey, value, vscode.ConfigurationTarget.Workspace, config.workspaceValue, false);
-    await fn(configKey, value, vscode.ConfigurationTarget.WorkspaceFolder, config.workspaceFolderValue, false);
+    const config = vscode.workspace.getConfiguration().inspect(EXTENSION_CONFIG_KEY);
+    await fn(configKey, value, vscode.ConfigurationTarget.Global, config?.globalValue, true);
+    await fn(configKey, value, vscode.ConfigurationTarget.Workspace, config?.workspaceValue, false);
+    await fn(configKey, value, vscode.ConfigurationTarget.WorkspaceFolder, config?.workspaceFolderValue, false);
 }
 
 // Functions for working with the list of known kubeconfigs
 
-export function getKnownKubeconfigs(): string[] {
+export function getRawKnownKubeconfigs(): string[] {
     const kkcConfig = vscode.workspace.getConfiguration(EXTENSION_CONFIG_KEY)[KNOWN_KUBECONFIGS_KEY];
-    if (!kkcConfig || !kkcConfig.length) {
+    if (!Array.isArray(kkcConfig) || kkcConfig.length === 0) {
         return [];
     }
-    (kkcConfig as string[]).forEach((value, index) => {
-        const interpolatedValue = interpolateVariables(value);
-        kkcConfig[index] = interpolatedValue;
-    });
-    return kkcConfig as string[];
+    return kkcConfig.filter((value): value is string => typeof value === 'string');
 }
 
-export async function addKnownKubeconfig(kubeconfigPath: string) {
-    await addValueToConfigArray(KNOWN_KUBECONFIGS_KEY, kubeconfigPath);
+export function getKnownKubeconfigs(): string[] {
+    const useWsl = getUseWsl();
+    return getRawKnownKubeconfigs().map((value) => resolveConfigKubeconfigValue(value, useWsl));
+}
+
+export async function addKnownKubeconfig(kubeconfigPath: string): Promise<void> {
+    await atAllConfigScopes(addKnownKubeconfigAtScope, KNOWN_KUBECONFIGS_KEY, kubeconfigPath);
+}
+
+export async function removeKnownKubeconfig(kubeconfigPath: string): Promise<void> {
+    await atAllConfigScopes(removeKnownKubeconfigAtScope, KNOWN_KUBECONFIGS_KEY, kubeconfigPath);
 }
 
 // Functions for working with the active kubeconfig setting
@@ -99,7 +137,15 @@ export async function setActiveKubeconfig(kubeconfig: string): Promise<void> {
 }
 
 export function getActiveKubeconfig(): string | undefined {
-    return interpolateVariables(vscode.workspace.getConfiguration(EXTENSION_CONFIG_KEY)[KUBECONFIG_PATH_KEY]);
+    const raw = vscode.workspace.getConfiguration(EXTENSION_CONFIG_KEY)[KUBECONFIG_PATH_KEY];
+    if (typeof raw !== 'string') {
+        return undefined;
+    }
+    const interpolated = interpolateVariables(raw);
+    if (!interpolated || getUseWsl()) {
+        return interpolated;
+    }
+    return interpolated.split(path.delimiter).map((segment) => expandHomePath(segment)).join(path.delimiter);
 }
 
 // Functions for working with tool paths
