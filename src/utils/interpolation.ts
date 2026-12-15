@@ -29,7 +29,20 @@ import { homedir } from 'os';
  *      ${selectedText} - the current selected text in the active file
  *      ${pathSeparator} - the character used by the operating system to separate components in file paths
  */
-export function interpolateVariables(value: string | undefined, recursive = false): string | undefined {
+export function expandHomePath(filePath: string, homeDir = homedir(), isWindows = process.platform === 'win32'): string {
+    if (!filePath) {
+        return filePath;
+    }
+    if (filePath === '~') {
+        return homeDir;
+    }
+    if (filePath.startsWith('~/') || (isWindows && filePath.startsWith('~\\'))) {
+        return path.join(homeDir, filePath.slice(2));
+    }
+    return filePath;
+}
+
+export function interpolateVariables(value: string | undefined, recursive = false, homeDir = homedir()): string | undefined {
     if (!value) {
         return value;
     }
@@ -39,7 +52,7 @@ export function interpolateVariables(value: string | undefined, recursive = fals
     const activeFile = vscode.window.activeTextEditor ? vscode.window.activeTextEditor.document : undefined; // TODO: upgrade TypeScript so we can use ?.
     const absoluteFilePath = activeFile ? activeFile.uri ? activeFile.uri.fsPath : undefined : undefined;  // TODO: upgrade TypeScript so we can use ?.
 
-    value = value.replace(/\${userHome}/g, homedir());
+    value = value.replace(/\${userHome}/g, homeDir);
 
     if (workspace) {
         value = value.replace(/\${workspaceFolder}/g, workspace.uri.fsPath);
@@ -93,15 +106,16 @@ export function interpolateVariables(value: string | undefined, recursive = fals
         return '';
     });
     value = value.replace(/\${config:(.*?)}/g, function (variable) {
-        const matches = variable.match(/\${env:(.*?)}/);
+        const matches = variable.match(/\${config:(.*?)}/);
         if (matches && matches.length > 1) {
-            return vscode.workspace.getConfiguration().get(matches[1], '');
+            const configured = vscode.workspace.getConfiguration().get(matches[1], '');
+            return configured === null || configured === undefined ? '' : String(configured);
         }
         return '';
     });
 
-    if (recursive && value.match(/\${(workspaceFolder|workspaceFolderBasename|fileWorkspaceFolder|relativeFile|fileBasename|fileBasenameNoExtension|fileExtname|fileDirname|cwd|pathSeparator|lineNumber|selectedText|env:(.*?)|config:(.*?))}/)) {
-        value = interpolateVariables(value, recursive);
+    if (recursive && value.match(/\${(userHome|workspaceFolder|workspaceFolderBasename|fileWorkspaceFolder|relativeFile|fileBasename|fileBasenameNoExtension|fileExtname|fileDirname|cwd|pathSeparator|lineNumber|selectedText|env:(.*?)|config:(.*?))}/)) {
+        value = interpolateVariables(value, recursive, homeDir);
     }
     return value;
 }
