@@ -8,7 +8,6 @@ import {
     invokeFileCommandWithFeedback,
     replaceFromStdin,
     replaceFromStdinArgs,
-    wslPathArgs,
 } from '../../../../src/components/kubectl/file-commands';
 
 suite('File command security', () => {
@@ -26,9 +25,6 @@ suite('File command security', () => {
 
     test('leaves an existing WSL path unchanged', async () => {
         assert.strictEqual(await hostPathToWsl('/tmp/manifest.yaml'), '/tmp/manifest.yaml');
-        assert.deepStrictEqual(wslPathArgs('C:\\work dir\\manifest.yaml'), [
-            '--exec', 'wslpath', '-a', '-u', 'C:\\work dir\\manifest.yaml'
-        ]);
     });
 
     test('surfaces WSL path conversion failures', async () => {
@@ -38,10 +34,7 @@ suite('File command security', () => {
             () => hostPathToWsl('C:\\work dir\\manifest.yaml', execute),
             /Unable to convert the Windows path for WSL\./
         );
-        sinon.assert.calledOnceWithExactly(execute, {
-            executable: 'wsl.exe',
-            args: ['--exec', 'wslpath', '-a', '-u', 'C:\\work dir\\manifest.yaml'],
-        });
+        sinon.assert.calledOnceWithExactly(execute, ['/bin/wslpath', '-a', '-u', 'C:\\work dir\\manifest.yaml']);
     });
 
     test('invokes a file command through the argv API', async () => {

@@ -9,7 +9,7 @@ import { Kubectl, createOnBinary as kubectlCreateOnBinary } from '../../kubectl'
 import { getCurrentContext } from '../../kubectlUtils';
 import { succeeded } from '../../errorable';
 import { FileBacked } from '../../utils/filebacked';
-import { getKubeconfigPath } from '../kubectl/kubeconfig';
+import { getKubeconfigPath, hasExistingKubeconfigFile } from '../kubectl/kubeconfig';
 import { getToolPath } from '../config/config';
 import { Host } from '../../host';
 import { mkdirp } from 'mkdirp';
@@ -114,22 +114,11 @@ async function ensureCacheIsForCurrentKubeconfig(): Promise<void> {
     }
 }
 
-async function getKubeconfigPathHash(): Promise<string | undefined> {
+export async function getKubeconfigPathHash(): Promise<string | undefined> {
     const kubeconfigPath = getKubeconfigPath();
     const kubeconfigFilePath = kubeconfigPath.pathType === "host" ? kubeconfigPath.hostPath : kubeconfigPath.wslPath;
 
-    // TODO: fs.existsAsync looks in the host filesystem, even in the case of a WSL path. This needs fixing to handle
-    // WSL paths properly.
-    // For multi-path KUBECONFIG, split and check for path existence
-    const paths = kubeconfigFilePath.split(path.delimiter).filter((p) => p.length > 0);
-    let anyExists = false;
-    for (const p of paths) {
-        if (await fs.existsAsync(p)) {
-            anyExists = true;
-            break;
-        }
-    }
-    if (!anyExists) {
+    if (!(await hasExistingKubeconfigFile(kubeconfigPath))) {
         return undefined;
     }
     const kubeconfigHashText = crypto.createHash('sha256').update(Buffer.from(kubeconfigFilePath)).digest('hex');

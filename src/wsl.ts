@@ -1,4 +1,5 @@
 import { spawnSync } from 'child_process';
+import { executeCommand } from './process';
 import type { ShellResult } from './shell';
 import * as path from 'path';
 
@@ -14,6 +15,18 @@ export function getWindowsSystemExecutable(filename: string, environment: NodeJS
 export function normalizeWslPath(filePath: string): string {
     // Backslashes are filename characters in absolute guest paths.
     return filePath.startsWith('/') ? filePath : filePath.replace(/\\/g, '/');
+}
+
+export async function execWsl(args: readonly string[]): Promise<ShellResult> {
+    const executable = getWindowsSystemExecutable('wsl.exe', process.env);
+    if (!executable) {
+        throw new Error('Unable to find the Windows system WSL executable.');
+    }
+    try {
+        return await executeCommand({ executable, args: ['--exec', ...args] });
+    } catch (error) {
+        throw new Error(`Unable to run WSL: ${error instanceof Error ? error.message : String(error)}`);
+    }
 }
 
 export function execWslSync(args: readonly string[]): ShellResult {
