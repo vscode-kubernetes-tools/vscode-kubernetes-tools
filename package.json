@@ -1244,6 +1244,13 @@
                 "language": "helm",
                 "scopeName": "source.helm",
                 "path": "./syntaxes/helm.tmLanguage.json"
+            },
+            {
+                "scopeName": "source.helm.template-injection",
+                "path": "./syntaxes/helm-template.injection.tmLanguage.json",
+                "injectTo": [
+                    "source.helm"
+                ]
             }
         ],
         "snippets": [
@@ -1337,6 +1344,8 @@
         "sinon": "^22.1.0",
         "ts-loader": "^9.6.2",
         "typescript": "^6.0.3",
+        "vscode-oniguruma": "^1.7.0",
+        "vscode-textmate": "^9.4.1",
         "webpack": "^5.113.0",
         "webpack-cli": "^7.3.1"
     },
