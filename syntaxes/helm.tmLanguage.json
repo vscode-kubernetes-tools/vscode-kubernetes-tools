@@ -77,6 +77,7 @@
 				{"include": "#keywords"},
 				{"include": "#variables"},
 				{"include": "#strings"},
+				{"include": "#raw-strings"},
 				{"include": "#operators"},
 				{"include": "#values"},
 				{"include": "#support"},
@@ -90,6 +91,11 @@
 				"match": "\\b(if|else|range|define|template|include|end|block|with)\\b"
 			}
 			]
+		},
+		"raw-strings": {
+			"name": "string.quoted.raw.helm",
+			"begin": "`",
+			"end": "`"
 		},
 		"strings": {
 			"name": "string.quoted.double.helm",
@@ -225,7 +231,7 @@
 							"include": "#flow-scalar-plain-out-implicit-type"
 						},
 						{
-							"begin": "(?x)\n                                  [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                                | [?:-] \\S\n                            ",
+							"begin": "(?x)\n                                  [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                                | [?:-] (?=\\S)\n                            ",
 							"beginCaptures": {
 								"0": {
 									"name": "entity.name.tag.yaml"
@@ -619,7 +625,7 @@
 					"include": "#flow-scalar-plain-out-implicit-type"
 				},
 				{
-					"begin": "(?x)\n                          [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                        | [?:-] \\S\n                    ",
+					"begin": "(?x)\n                          [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                        | [?:-] (?=\\S)\n                    ",
 					"end": "(?x)\n                        (?=\n                              \\s* $\n                            | \\s+ \\#\n                            | \\s* : (\\s|$)\n                        )\n                    ",
 					"name": "string.unquoted.plain.out.yaml"
 				}
