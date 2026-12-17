@@ -1,0 +1,31 @@
+{
+	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+	"name": "Helm template actions inside YAML scalars and comments",
+	"scopeName": "source.helm.template-injection",
+	"injectionSelector": "L:source.helm -meta.tag.gotpl.instruction",
+	"patterns": [
+		{
+			"name": "meta.tag.gotpl.instruction",
+			"begin": "({{-?)\\s*",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.definition.mapping.begin.helm"
+				}
+			},
+			"end": "\\s*(-?}})",
+			"endCaptures": {
+				"0": {
+					"name": "punctuation.definition.mapping.end.helm"
+				}
+			},
+			"patterns": [
+				{
+					"include": "source.helm#gotpl-comment"
+				},
+				{
+					"include": "source.helm#gotpl-expressions"
+				}
+			]
+		}
+	]
+}

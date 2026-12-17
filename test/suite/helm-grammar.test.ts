@@ -1,0 +1,130 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as oniguruma from 'vscode-oniguruma';
+import * as textmate from 'vscode-textmate';
+
+const repoRoot = path.resolve(__dirname, '../../..');
+const grammarFiles: { [scopeName: string]: string } = {
+    'source.helm': path.join(repoRoot, 'syntaxes/helm.tmLanguage.json'),
+    'source.helm.template-injection': path.join(repoRoot, 'syntaxes/helm-template.injection.tmLanguage.json'),
+};
+
+const ACTION = 'meta.tag.gotpl.instruction';
+
+let grammar: textmate.IGrammar;
+
+async function loadGrammar(): Promise<textmate.IGrammar> {
+    const wasm = fs.readFileSync(path.join(path.dirname(require.resolve('vscode-oniguruma')), 'onig.wasm'));
+    await oniguruma.loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) as ArrayBuffer);
+    const registry = new textmate.Registry({
+        onigLib: Promise.resolve({
+            createOnigScanner: (sources: string[]) => new oniguruma.OnigScanner(sources),
+            createOnigString: (s: string) => new oniguruma.OnigString(s),
+        }),
+        loadGrammar: async (scopeName: string) => {
+            const file = grammarFiles[scopeName];
+            return file ? textmate.parseRawGrammar(fs.readFileSync(file, 'utf8'), file) : null;
+        },
+        getInjections: (scopeName: string) => scopeName === 'source.helm' ? ['source.helm.template-injection'] : undefined,
+    });
+    const loaded = await registry.loadGrammar('source.helm');
+    assert.ok(loaded, 'the Helm grammar should load');
+    return loaded!;
+}
+
+// Scopes of the token covering each character, line by line.
+function scopesAt(text: string): string[][][] {
+    let state = textmate.INITIAL;
+    return text.split('\n').map((line) => {
+        const result = grammar.tokenizeLine(line, state);
+        state = result.ruleStack;
+        const perChar: string[][] = [];
+        for (const token of result.tokens) {
+            for (let i = token.startIndex; i < token.endIndex; i++) {
+                perChar[i] = token.scopes;
+            }
+        }
+        return perChar;
+    });
+}
+
+// Every {{ ... }} in the text is a template action, and the text after its }} is not.
+function assertActionsHighlighted(text: string): void {
+    const scopes = scopesAt(text);
+    text.split('\n').forEach((line, n) => {
+        const pattern = /\{\{.*?\}\}/g;
+        let match: RegExpExecArray | null;
+        while ((match = pattern.exec(line)) !== null) {
+            const start = match.index;
+            const end = start + match[0].length;
+            for (let i = start; i < end; i++) {
+                assert.ok(scopes[n][i].includes(ACTION), `line ${n + 1} col ${i + 1} of '${line}' should be in a template action, got ${scopes[n][i].join(' ')}`);
+            }
+            if (end < line.length && !line.startsWith('{{', end)) {
+                assert.ok(!scopes[n][end].includes(ACTION), `line ${n + 1}: the action in '${line}' should end at col ${end}`);
+            }
+        }
+    });
+}
+
+suite("Helm grammar", () => {
+    suiteSetup(async () => {
+        grammar = await loadGrammar();
+    });
+
+    test("actions after literal text in a plain scalar (#759)", () => {
+        assertActionsHighlighted(
+`metadata:
+  annotations:
+    example.com/good: {{ .Values.a }}-as-well
+    example.com/bad: unfortunately-{{ .Values.b }}
+    example.com/also.bad: unfortunately-{{ .Values.c }}-either`);
+    });
+
+    test("actions after a hyphen (#1190)", () => {
+        assertActionsHighlighted(`test: {{ include "foo" . }}{{ if .Values.condition }}-{{ .Values.bar }}{{ end }}`);
+    });
+
+    test("actions inside quoted strings", () => {
+        assertActionsHighlighted(
+`name: "{{ include "x.name" . }}-{{ .Release.Name }}"
+single: '{{ .Values.a }}'
+image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"`);
+    });
+
+    test("actions inside block scalars, also after a column-0 action", () => {
+        assertActionsHighlighted(
+`data:
+  script.sh: |
+    echo "{{ .Values.greeting }}"
+{{- if .Values.extra }}
+    echo extra {{ printf "%s-%d" .Values.name 3 }}
+{{- end }}
+  folded: >-
+    text {{ .Values.t }}`);
+        const scopes = scopesAt(`data:\n  script.sh: |\n    set -e\n{{- if .Values.extra }}\n    echo extra\n{{- end }}`);
+        assert.ok(scopes[4][6].some((s) => s.startsWith('string.unquoted.block')), 'the block scalar should continue after a column-0 action');
+    });
+
+    test("actions inside YAML comments, which Helm renders too", () => {
+        assertActionsHighlighted(`# rendered: {{ .Values.inComment }}`);
+    });
+
+    test("backtick raw strings keep braces inside them", () => {
+        const text = 'alert: {{ `{{ $labels.instance }} is down` }}';
+        const scopes = scopesAt(text);
+        const inner = text.indexOf('{{ $labels');
+        assert.ok(scopes[0][inner].includes('string.quoted.raw.helm'), 'braces inside a raw string are part of the string');
+        assert.ok(!scopes[0][text.length - 1].includes('string.quoted.raw.helm'), 'the action closes after the raw string');
+        assert.ok(scopes[0][text.length - 1].includes(ACTION));
+    });
+
+    test("keys and plain values around actions stay YAML", () => {
+        const scopes = scopesAt(`plain: repo/{{ .Values.name }}\nafter: value`);
+        assert.ok(scopes[0][0].includes('entity.name.tag.yaml'));
+        assert.ok(scopes[0][7].includes('string.unquoted.plain.out.yaml'));
+        assert.ok(scopes[1][0].includes('entity.name.tag.yaml'));
+        assert.ok(scopes[1][7].includes('string.unquoted.plain.out.yaml'));
+    });
+});
