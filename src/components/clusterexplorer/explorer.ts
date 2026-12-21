@@ -90,10 +90,9 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
     private readonly extenders = Array.of<ExplorerExtender<ClusterExplorerNode>>();
     private readonly customisers = Array.of<ExplorerUICustomizer<ClusterExplorerNode>>();
     private refreshTimer: NodeJS.Timeout | undefined;
-    private readonly refreshQueue = Array<ClusterExplorerNode>();
-    private readonly expandedWatchNodes = new Map<string, ClusterExplorerNode>();
-    private readonly manualWatchNodes = new Map<string, ClusterExplorerNode>();
-    private readonly currentWatchNodes = new Map<string, ClusterExplorerNode>();
+    private readonly refreshQueue = new Set<string>();
+    private readonly watches = new Map<string, { node: ClusterExplorerNode; manual: boolean }>();
+    private readonly stoppedWatches = new Set<string>();
 
     constructor(private readonly kubectl: Kubectl, private readonly host: Host) {
         host.onDidChangeConfiguration((change) => {
@@ -109,29 +108,30 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             showCollapseAll: true
         });
         return vscode.Disposable.from(
-			viewer,
-            clusterAccess.onDidAllow(() => {
-                this.refresh();
-                for (const node of this.expandedWatchNodes.values()) {
-                    this.expand(node);
-                }
-                for (const node of this.manualWatchNodes.values()) {
-                    this.watch(node);
-                }
-            }),
-            clusterAccess.onDidBlock(() => {
-                WatchManager.instance().pause();
-                this.refresh();
-            }),
+            viewer,
+            new vscode.Disposable(() => this.clearWatches()),
+            clusterAccess.onDidAllow(() => this.restartWatches()),
+            clusterAccess.onDidBlock(() => this.restartWatches()),
+            kubectlUtils.onDidChangeNamespaceEmitter.event(() => this.restartWatches()),
             viewer.onDidCollapseElement(this.onElementCollapsed, this),
             viewer.onDidExpandElement(this.onElementExpanded, this)
         );
     }
 
+    private restartWatches(): void {
+        this.refreshQueue.clear();
+        WatchManager.instance().clear();
+        this.refresh();
+        for (const [id, watch] of this.watches) {
+            this.startWatch(id, watch.node, watch.manual);
+        }
+    }
+
     getTreeItem(element: ClusterExplorerNode): vscode.TreeItem | Thenable<vscode.TreeItem> {
         const watchId = this.getIdForWatch(element);
-        if (watchId && (this.expandedWatchNodes.has(watchId) || this.manualWatchNodes.has(watchId))) {
-            this.currentWatchNodes.set(watchId, element);
+        const watch = watchId && this.watches.get(watchId);
+        if (watch) {
+            watch.node = element;
         }
         const isAllowed = clusterAccess.captureAccess();
         const baseTreeItem = element.getTreeItem();
@@ -173,18 +173,24 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             console.log('Failed getting id for watch.');
             return;
         }
-        if (this.manualWatchNodes.get(id) !== node) {
-            WatchManager.instance().removeWatch(id);
-        }
-        this.manualWatchNodes.set(id, node);
-        this.currentWatchNodes.set(id, node);
-        const hasAccess = clusterAccess.captureAccess();
-        await this.startWatch(node, id, () => hasAccess() && this.manualWatchNodes.get(id) === node);
+        this.stoppedWatches.delete(id);
+        await this.startWatch(id, node, true);
     }
 
-    private async startWatch(node: ClusterExplorerNode, id: string, isAllowed: () => boolean): Promise<void> {
+    private async startWatch(id: string, node: ClusterExplorerNode, manual: boolean): Promise<void> {
+        const watch = { node, manual };
+        this.watches.set(id, watch);
+        WatchManager.instance().removeWatch(id);
+        const hasAccess = clusterAccess.captureAccess();
+        const isAllowed = () => hasAccess() && this.watches.get(id) === watch;
         if (!isAllowed()) {
             return;
+        }
+        if (!manual) {
+            const { label } = await node.getTreeItem();
+            if (!isAllowed() || !label || !getResourcesToBeWatched().includes(treeItemLabel(label))) {
+                return;
+            }
         }
         const namespace = await kubectlUtils.currentNamespace(this.kubectl);
         if (!isAllowed()) {
@@ -200,29 +206,26 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
         }
         const onWatchNotification = (type: string, _obj: any) => {
             if (type) {
-                this.queueRefresh(node);
+                this.queueRefresh(watch.node);
             }
         };
 
         await WatchManager.instance().addWatch(id, apiUri, undefined, onWatchNotification, isAllowed);
     }
 
-    stopWatching(node: ClusterExplorerNode): void
-    {
+    stopWatching(node: ClusterExplorerNode): void {
         const id = this.getIdForWatch(node);
         if (id) {
-            this.manualWatchNodes.delete(id);
-            if (!this.expandedWatchNodes.has(id)) {
-                this.currentWatchNodes.delete(id);
-            }
-            WatchManager.instance().removeWatch(id);
+            this.stoppedWatches.add(id);
+            this.collapse(node);
         }
     }
 
     clearWatches(): void {
-        this.expandedWatchNodes.clear();
-        this.manualWatchNodes.clear();
-        this.currentWatchNodes.clear();
+        clearTimeout(this.refreshTimer);
+        this.refreshQueue.clear();
+        this.stoppedWatches.clear();
+        this.watches.clear();
         WatchManager.instance().clear();
     }
 
@@ -277,16 +280,15 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             // the tree is not refreshed for every change but once after a while.
             // Every call resets a timer which trigger the tree refresh
             clearTimeout(this.refreshTimer);
-            // check if element already is in refreshqueue before pushing it
-            const alreadyInQueue = this.refreshQueue.some((queueEntry) => currentNodeId === this.getIdForWatch(queueEntry));
-            if (!alreadyInQueue) {
-                this.refreshQueue.push(this.currentWatchNodes.get(currentNodeId) ?? node);
-            }
+            this.refreshQueue.add(currentNodeId);
             this.refreshTimer = setTimeout(() => {
-                this.refreshQueue.splice(0).forEach((n) => {
-                    const id = this.getIdForWatch(n);
-                    this.refresh((id && this.currentWatchNodes.get(id)) || n);
-                });
+                for (const id of this.refreshQueue) {
+                    const watch = this.watches.get(id);
+                    if (watch) {
+                        this.refresh(watch.node);
+                    }
+                }
+                this.refreshQueue.clear();
             }, 500);
         }
     }
@@ -301,50 +303,19 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
 
     private expand(node: ClusterExplorerNode) {
         const watchId = this.getIdForWatch(node);
-        if (!watchId) {
+        if (!watchId || this.stoppedWatches.has(watchId) || this.watches.get(watchId)?.manual) {
             return;
         }
-        const previousNode = this.expandedWatchNodes.get(watchId);
-        if (previousNode && previousNode !== node && !this.manualWatchNodes.has(watchId)) {
-            WatchManager.instance().removeWatch(watchId);
-        }
-        this.expandedWatchNodes.set(watchId, node);
-        this.currentWatchNodes.set(watchId, node);
-        const hasAccess = clusterAccess.captureAccess();
-        const isAllowed = () => hasAccess() && this.expandedWatchNodes.get(watchId) === node;
-        if (!isAllowed()) {
-            return;
-        }
-        const treeItem = node.getTreeItem();
-        providerResult.transform(treeItem, (ti) => {
-            if (isAllowed() && !this.manualWatchNodes.has(watchId) && this.shouldCreateWatch(ti.label, watchId)) {
-                this.startWatch(node, watchId, isAllowed);
-            }
-        });
+        this.startWatch(watchId, node, false);
     }
 
     private collapse(node: ClusterExplorerNode) {
         const watchId = this.getIdForWatch(node);
         if (watchId) {
-            this.expandedWatchNodes.delete(watchId);
-            this.stopWatching(node);
+            this.watches.delete(watchId);
+            this.refreshQueue.delete(watchId);
+            WatchManager.instance().removeWatch(watchId);
         }
-    }
-
-    private shouldCreateWatch(label: string | vscode.TreeItemLabel | undefined, watchId: string | undefined): boolean {
-        if (!watchId) {
-            return false;
-        }
-        if (WatchManager.instance().existsWatch(watchId)) {
-            return true;
-        }
-        const resourcesToWatch = getResourcesToBeWatched();
-        if (label &&
-            resourcesToWatch.length > 0 &&
-            resourcesToWatch.indexOf(treeItemLabel(label)) !== -1) {
-            return true;
-        }
-        return false;
     }
 
     public getIdForWatch(node: ClusterExplorerNode): string | undefined {

@@ -1,6 +1,8 @@
 import * as assert from 'assert';
 import * as sinon from 'sinon';
 import * as path from 'path';
+import * as nativeFs from 'fs';
+import * as os from 'os';
 import * as vscode from 'vscode';
 import { EventEmitter as NodeEventEmitter } from 'events';
 import { PassThrough } from 'stream';
@@ -22,7 +24,7 @@ import * as kubeconfig from '../../../../src/components/kubectl/kubeconfig';
 import * as shellModule from '../../../../src/shell';
 import * as telemetry from '../../../../src/telemetry';
 import { invalidateClusterType, telemetrise } from '../../../../src/telemetry-helper';
-import { Kubectl, create as createKubectl, createLocal } from '../../../../src/kubectl';
+import { Kubectl, create as createKubectl, createLocal, createOnBinary } from '../../../../src/kubectl';
 import { Host } from '../../../../src/host';
 import { fs } from '../../../../src/fs';
 import * as autoversion from '../../../../src/components/kubectl/autoversion';
@@ -33,6 +35,12 @@ import * as swagger from '../../../../src/components/swagger/swagger';
 import { KubernetesClusterSchemaHolder } from '../../../../src/yaml-support/schema-holder';
 import { setAssetContext } from '../../../../src/assets';
 import { FileBacked } from '../../../../src/utils/filebacked';
+import * as explainer from '../../../../src/explainer';
+import { explainSwagger } from '../../../../src/extension';
+import * as helm from '../../../../src/helm.exec';
+import { apiVersion as helmApi } from '../../../../src/api/implementation/helm/versions';
+import { apiVersion as kubectlApi } from '../../../../src/api/implementation/kubectl/versions';
+import { PortForwardStatusBarManager } from '../../../../src/components/kubectl/port-forward-ui';
 
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -128,6 +136,62 @@ suite('On-demand cluster connection: access gate', () => {
 });
 
 suite('On-demand cluster connection: explicit use detection', () => {
+    teardown(() => sinon.restore());
+
+    test('waits for a successful foreground request, not cancellation or local config reads', async () => {
+        sinon.stub(clusterAccess, 'isAllowed').returns(false);
+        const unlock = sinon.stub(clusterAccess, 'noteExplicitUse');
+        const client = createOnBinary({} as Host, fs, shellModule.shell, '/path/kubectl');
+        const pending = sinon.promise<processes.ProcessResult>();
+        const success = { code: 0, stdout: '', stderr: '' };
+        const exec = sinon.stub(processes, 'executeCommand').resolves(success);
+        try {
+            clusterAccess.runCommand(() => undefined);
+            await clusterAccess.runCommand(() => client.invokeCommandArgs(['config', 'view']));
+            exec.resetHistory();
+            exec.returns(pending);
+            const get = telemetrise('extension.vsKubernetesGet', client, () => client.invokeCommandArgs(['get', 'pods']));
+            const command = clusterAccess.runCommand(() => get());
+            await settled();
+            sinon.assert.calledOnce(exec);
+            assert.deepStrictEqual(exec.firstCall.args[0].args, ['get', 'pods']);
+            sinon.assert.notCalled(unlock);
+            pending.resolve(success);
+            await command;
+            sinon.assert.calledOnce(unlock);
+        } finally {
+            client.dispose();
+        }
+    });
+
+    test('does not retry a failed Explain request on hover while blocked', async () => {
+        const allowed = sinon.stub(clusterAccess, 'isAllowed').returns(true);
+        const read = sinon.stub(explainer, 'readSwagger').rejects(new Error('offline'));
+        sinon.stub(vscode.window, 'showErrorMessage').resolves();
+        await explainSwagger(true);
+        allowed.returns(false);
+        assert.strictEqual(await explainSwagger(), undefined);
+        sinon.assert.calledOnce(read);
+    });
+
+    test('checks access at invocation time for cached consumer APIs', async () => {
+        const allowed = sinon.stub(clusterAccess, 'isAllowed').returns(false);
+        const client = { legacyInvokeAsync: sinon.stub(), legacySpawnAsChild: sinon.stub() };
+        const exec = sinon.stub(helm, 'helmExecAsync').resolves(undefined);
+        const k = kubectlApi(client as unknown as Kubectl, {} as PortForwardStatusBarManager, 'v1');
+        const h = helmApi('v1');
+        assert.ok(k.available && h.available);
+        for (const [access, expected] of [[false, 0], [true, 1], [false, 1]] as const) {
+            allowed.returns(access);
+            await k.api.invokeCommand('get pods');
+            await k.api.portForward('pod', 'default', 8080, 80);
+            await h.api.invokeCommand('list');
+            for (const call of [client.legacyInvokeAsync, client.legacySpawnAsChild, exec]) {
+                assert.strictEqual(call.callCount, expected);
+            }
+        }
+    });
+
     test('counts Kubernetes commands but not Helm, Minikube or cloud explorer commands', () => {
         assert.strictEqual(isKubernetesCommand('extension.vsKubernetesGet'), true);
         assert.strictEqual(isKubernetesCommand(CONNECT_CLUSTER_COMMAND), true);
@@ -148,6 +212,7 @@ suite('On-demand cluster connection: Clusters view', () => {
     let noteExplicitUse: sinon.SinonStub;
     let visibility: vscode.EventEmitter<vscode.TreeViewVisibilityChangeEvent>;
     let expansion: vscode.EventEmitter<vscode.TreeViewExpansionEvent<unknown>>;
+    let collapse: vscode.EventEmitter<vscode.TreeViewExpansionEvent<unknown>>;
     let allow: vscode.EventEmitter<void>;
     let block: vscode.EventEmitter<void>;
 
@@ -161,15 +226,15 @@ suite('On-demand cluster connection: Clusters view', () => {
         noteExplicitUse = sandbox.stub(clusterAccess, 'noteExplicitUse');
         visibility = new vscode.EventEmitter<vscode.TreeViewVisibilityChangeEvent>();
         expansion = new vscode.EventEmitter<vscode.TreeViewExpansionEvent<unknown>>();
+        collapse = new vscode.EventEmitter<vscode.TreeViewExpansionEvent<unknown>>();
         allow = new vscode.EventEmitter<void>();
         block = new vscode.EventEmitter<void>();
         sandbox.replace(clusterAccess, 'onDidAllow', allow.event);
         sandbox.replace(clusterAccess, 'onDidBlock', block.event);
-        const noEvent = () => ({ dispose: () => undefined });
         sandbox.stub(vscode.window, 'createTreeView').callsFake(() => ({
             get visible() { return false; },
             onDidChangeVisibility: visibility.event,
-            onDidCollapseElement: noEvent,
+            onDidCollapseElement: collapse.event,
             onDidExpandElement: expansion.event,
             dispose: () => undefined,
         }) as unknown as vscode.TreeView<unknown>);
@@ -177,6 +242,7 @@ suite('On-demand cluster connection: Clusters view', () => {
     teardown(() => {
         visibility.dispose();
         expansion.dispose();
+        collapse.dispose();
         allow.dispose();
         block.dispose();
         sandbox.restore();
@@ -259,6 +325,45 @@ suite('On-demand cluster connection: Clusters view', () => {
     });
 
     for (const mode of ['manual', 'automatic']) {
+        test(`moves a ${mode} watch to the new namespace and respects Stop Watching`, async () => {
+            const allowed = sandbox.stub(clusterAccess, 'isAllowed').returns(true);
+            const namespace = sandbox.stub(kubectlUtils, 'currentNamespace').resolves('default');
+            sandbox.stub(kubeconfig, 'loadKubeconfig').resolves();
+            const folder = ResourceFolderNode.create(allKinds.pod);
+            sandbox.stub(folder, 'apiURI').callsFake(async (_, ns) => `/api/v1/namespaces/${ns}/pods`);
+            sandbox.stub(config, 'getResourcesToBeWatched').returns(mode === 'automatic' ? [folder.kind.pluralDisplayName] : []);
+            const watch = sandbox.stub(Watch.prototype, 'watch').callsFake(async () => new AbortController());
+            const tree = explorer.create({} as Kubectl, { onDidChangeConfiguration: sandbox.stub() } as unknown as Host);
+            const view = tree.initialize();
+            try {
+                expansion.fire({ element: folder });
+                if (mode === 'manual') {
+                    await tree.watch(folder);
+                }
+                await settled();
+                const original = await watch.firstCall.returnValue;
+                namespace.resolves('prod');
+                kubectlUtils.onDidChangeNamespaceEmitter.fire('prod');
+                await settled();
+                assert.ok(original.signal.aborted);
+                assert.strictEqual(watch.secondCall.args[0], '/api/v1/namespaces/prod/pods');
+                tree.stopWatching(folder);
+                allowed.returns(false);
+                block.fire();
+                allowed.returns(true);
+                allow.fire();
+                collapse.fire({ element: folder });
+                expansion.fire({ element: folder });
+                await settled();
+                sinon.assert.calledTwice(watch);
+                await tree.watch(folder);
+                sinon.assert.calledThrice(watch);
+            } finally {
+                tree.clearWatches();
+                view.dispose();
+            }
+        });
+
         test(`replaces a ${mode} watch when the tree node changes`, async () => {
             sandbox.stub(clusterAccess, 'isAllowed').returns(true);
             sandbox.stub(kubectlUtils, 'currentNamespace').resolves('default');
@@ -366,6 +471,8 @@ suite('On-demand cluster connection: YAML schema cache', () => {
 
         sinon.assert.calledOnce(fetch);
         assert.strictEqual(cache.active(), 'cluster schema');
+        allowed = false;
+        assert.strictEqual(cache.active(), 'fallback');
     });
 
     test('fetches on creation by default, as before', async () => {
@@ -644,19 +751,68 @@ suite('On-demand cluster connection: inferred kubectl version', () => {
         pathLookup.resolves('/path/kubectl');
         const readCache = sandbox.stub(fs, 'dirSync');
 
-        assert.strictEqual(await executableUsed(), 'kubectl');
+        assert.strictEqual(await executableUsed(), '/path/kubectl');
         sinon.assert.notCalled(readCache);
         sinon.assert.notCalled(ensureSuitableKubectl);
     });
 
-    test('falls back to kubectl when the cache directory does not exist', async () => {
+    test('reports no binary when the cache directory does not exist', async () => {
         sandbox.stub(clusterAccess, 'isAllowed').returns(false);
         sandbox.stub(fs, 'existsSync').callThrough().withArgs(cacheDir).returns(false);
         const readCache = sandbox.stub(fs, 'dirSync');
 
-        assert.strictEqual(await executableUsed(), 'kubectl');
+        const spawn = sandbox.stub(processes, 'spawnCommand');
+        assert.strictEqual((await kubectl.spawnCommandArgs(['config', 'view'])).resultKind, 'exec-bin-not-found');
+        sinon.assert.notCalled(spawn);
         sinon.assert.notCalled(readCache);
         sinon.assert.notCalled(ensureSuitableKubectl);
+    });
+
+    test('does not resolve a workspace kubectl through a relative PATH entry', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        pathLookup.restore();
+        sandbox.stub(fs, 'existsSync').callThrough().withArgs(cacheDir).returns(false);
+        const cwd = nativeFs.mkdtempSync(path.join(os.tmpdir(), 'kubectl-local-'));
+        const bin = path.join(cwd, 'kubectl');
+        const marker = path.join(cwd, 'ran');
+        const shell = { ...shellModule.shell, execOpts: () => ({ cwd, env: { PATH: '.:/usr/bin' } }) };
+        const client = createLocal({} as Host, fs, shell);
+        try {
+            nativeFs.writeFileSync(bin, '#!/bin/sh\n: > ran\n', { mode: 0o755 });
+            await client.invokeCommandArgs(['config', 'view', '-o', 'json']);
+            assert.ok(!nativeFs.existsSync(marker));
+        } finally {
+            client.dispose();
+            nativeFs.rmSync(marker, { force: true });
+            nativeFs.unlinkSync(bin);
+            nativeFs.rmdirSync(cwd);
+        }
+    });
+
+    test('discards a pending server version and never launches the caller after revocation', async () => {
+        ensureSuitableKubectl.restore();
+        const allowed = sandbox.stub(clusterAccess, 'isAllowed').returns(true);
+        pathLookup.resolves('/path/kubectl');
+        sandbox.stub(fs, 'existsAsync').resolves(true);
+        sandbox.stub(kubectlUtils, 'getCurrentContext').resolves({
+            contextName: 'dev', clusterName: 'dev', userName: 'dev', active: true, provider: '',
+        });
+        const versions = {};
+        sandbox.stub(FileBacked.prototype, 'get').resolves({ versions });
+        sandbox.stub(FileBacked.prototype, 'update').resolves();
+        const version = sinon.promise<processes.ProcessResult>();
+        const exec = sandbox.stub(processes, 'executeCommand').returns(version);
+        const spawn = sandbox.stub(processes, 'spawnCommand');
+        const caller = kubectl.spawnCommandArgs(['get', 'pods']);
+        await settled();
+        assert.deepStrictEqual(exec.firstCall.args[0].args, ['version', '-o', 'json']);
+        allowed.returns(false);
+        version.resolve({ code: 0, stdout: '{"serverVersion":{"gitVersion":"v1.32.0"}}', stderr: '' });
+        await caller;
+        assert.deepStrictEqual(versions, {});
+        sinon.assert.notCalled(spawn);
     });
 
     test('uses the inferred kubectl once access is allowed, as before', async () => {
@@ -683,8 +839,8 @@ suite('On-demand cluster connection: inferred kubectl version', () => {
     test('does not query the server if access is blocked while resolving the version cache', async () => {
         ensureSuitableKubectl.restore();
         const allowed = sandbox.stub(clusterAccess, 'isAllowed').returns(true);
-        const readJSON = sandbox.stub();
-        const bootstrapper = { ensurePresent: async () => true, readJSON } as unknown as Kubectl;
+        const asJsonArgs = sandbox.stub();
+        const bootstrapper = { ensurePresent: async () => true, asJsonArgs } as unknown as Kubectl;
         sandbox.stub(fs, 'existsAsync').resolves(true);
         sandbox.stub(kubectlUtils, 'getCurrentContext').resolves({
             contextName: 'dev', clusterName: 'dev', userName: 'dev', active: true, provider: '',
@@ -696,7 +852,7 @@ suite('On-demand cluster connection: inferred kubectl version', () => {
         });
 
         assert.strictEqual(await autoversion.ensureSuitableKubectl(bootstrapper, shellModule.shell, {} as Host, clusterAccess.captureAccess()), undefined);
-        sinon.assert.notCalled(readJSON);
+        sinon.assert.notCalled(asJsonArgs);
     });
     test('does not run kubectl version compatibility check on failure while access is blocked', async () => {
         sandbox.stub(clusterAccess, 'isAllowed').returns(false);

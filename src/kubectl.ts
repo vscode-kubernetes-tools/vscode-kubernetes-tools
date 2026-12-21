@@ -85,7 +85,7 @@ interface Context {
     readonly host: Host;
     readonly fs: FS;
     readonly shell: Shell;
-    readonly pathfinder: (() => Promise<string>) | undefined;
+    readonly pathfinder: (() => Promise<string | undefined>) | undefined;
     binFound: boolean;
     binPath: string;
     binaryRevision: number;
@@ -108,7 +108,7 @@ class KubectlImpl implements Kubectl {
         host: Host,
         fs: FS,
         shell: Shell,
-        pathfinder: (() => Promise<string>) | undefined,
+        pathfinder: Context['pathfinder'],
         kubectlFound: false, // TODO: this is now safe to remove
         watchExecutionConfiguration: boolean,
         watchActiveKubeconfig: boolean,
@@ -230,7 +230,12 @@ class KubectlImpl implements Kubectl {
                 return;
             }
             this.outputTerminalExecutions.add(execution);
-            void execution.completed.finally(() => this.outputTerminalExecutions.delete(execution));
+            void execution.completed.then((code) => {
+                this.outputTerminalExecutions.delete(execution);
+                if (code === 0 && !this.disposed && revision === this.context.binaryRevision) {
+                    clusterAccess.requestSucceeded(args[0]);
+                }
+            });
         } catch (error) {
             if (!cancellation.signal.aborted && !this.disposed && revision === this.context.binaryRevision) {
                 await this.context.host.showErrorMessage(`Unable to start kubectl output terminal: ${String(error)}`);
@@ -305,6 +310,14 @@ class KubectlImpl implements Kubectl {
         }
     }
 
+    async localPath(): Promise<string | undefined> {
+        const status = await findBinary(this.context);
+        if (status.found && status.how !== 'pathfinder') {
+            return binutil.isFullyQualifiedPathEntry(status.where, this.context.shell.isWindows()) ? status.where : undefined;
+        }
+        return getUseWsl() ? undefined : findCachedKubectl(this.context.shell);
+    }
+
     async ensurePresent(options: EnsurePresentOptions): Promise<boolean> {
         if (this.context.pathfinder) {
             return true;
@@ -323,11 +336,19 @@ class KubectlImpl implements Kubectl {
     }
 
     async invokeCommand(command: string, stdin?: string): Promise<ExecResult> {
-        return await invokeForResult(this.context, command, stdin);
+        const result = await invokeForResult(this.context, command, stdin);
+        if (ExecResult.succeeded(result)) {
+            clusterAccess.requestSucceeded(command);
+        }
+        return result;
     }
 
     async invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult> {
-        return await invokeForResultArgs(this.context, args, stdin);
+        const result = await invokeForResultArgs(this.context, args, stdin);
+        if (ExecResult.succeeded(result)) {
+            clusterAccess.requestSucceeded(args[0]);
+        }
+        return result;
     }
 
     async invokeCommandThen<T>(command: string, fn: (execResult: ExecResult) => T): Promise<T> {
@@ -505,7 +526,7 @@ export function create(versioning: KubectlVersioning, host: Host, fs: FS, shell:
     return createSingleVersion(host, fs, shell);
 }
 
-function createSingleVersion(host: Host, fs: FS, shell: Shell): Kubectl {
+function createSingleVersion(host: Host, fs: FS, shell: Shell): KubectlImpl {
     return new KubectlImpl(host, fs, shell, undefined, false, true, true);
 }
 
@@ -513,30 +534,24 @@ function createAutoVersioned(host: Host, fs: FS, shell: Shell): Kubectl {
     const bootstrapper = createSingleVersion(host, fs, shell);
     const pathfinder = async () => {
         const isAllowed = clusterAccess.captureAccess();
-        if (isAllowed()) {
-            const inferred = await ensureSuitableKubectl(bootstrapper, shell, host, isAllowed);
-            if (inferred) {
-                return inferred;
-            }
-            if (isAllowed()) {
-                return getToolPath(host, shell, 'kubectl') || 'kubectl';
-            }
+        if (!isAllowed()) {
+            return bootstrapper.localPath();
         }
-        return localKubectlPath(bootstrapper, host, shell);
+        const inferred = await ensureSuitableKubectl(bootstrapper, shell, host, isAllowed);
+        if (!isAllowed()) {
+            return undefined;
+        }
+        const bin = inferred ?? await bootstrapper.localPath();
+        return isAllowed() ? bin : undefined;
     };
     return new KubectlImpl(host, fs, shell, pathfinder, false, true, true, bootstrapper);
 }
 
 export function createLocal(host: Host, fs: FS, shell: Shell): Kubectl {
     const bootstrapper = createSingleVersion(host, fs, shell);
-    return new KubectlImpl(host, fs, shell, () => localKubectlPath(bootstrapper, host, shell), false, true, true, bootstrapper);
+    return new KubectlImpl(host, fs, shell, () => bootstrapper.localPath(), false, true, true, bootstrapper);
 }
 
-async function localKubectlPath(bootstrapper: Kubectl, host: Host, shell: Shell): Promise<string> {
-    // The autoversion cache contains host binaries, not WSL paths.
-    const cached = !getUseWsl() && !(await bootstrapper.ensurePresent({ silent: true })) ? findCachedKubectl(shell) : undefined;
-    return cached || getToolPath(host, shell, 'kubectl') || 'kubectl';
-}
 export function createOnBinary(host: Host, fs: FS, shell: Shell, bin: string): Kubectl {
     const pathfinder = async () => bin;
     return new KubectlImpl(host, fs, shell, pathfinder, false, false, false);
@@ -589,7 +604,9 @@ async function invokeAsync(context: Context, command: string, stdin?: string, ca
         } else {
             sr = await context.shell.execStreaming(cmd, callback);
         }
-        if (sr && sr.code !== 0) {
+        if (sr?.code === 0) {
+            clusterAccess.requestSucceeded(command);
+        } else if (sr) {
             checkPossibleIncompatibilityLegacy(context);
         }
         return sr;
@@ -720,7 +737,7 @@ function wslTerminalEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessE
 async function resolveKubectlPath(
     context: Context,
     errorMessageMode: CheckPresentMessageMode,
-    resolvePath: (context: Context) => Promise<string>
+    resolvePath: (context: Context) => Promise<string | undefined>
 ): Promise<string | undefined> {
     while (true) {
         const revision = context.binaryRevision;
@@ -737,7 +754,7 @@ async function resolveKubectlPath(
     }
 }
 
-async function unquotedBaseKubectlPath(context: Context): Promise<string> {
+async function unquotedBaseKubectlPath(context: Context): Promise<string | undefined> {
     if (context.pathfinder) {
         return await context.pathfinder();
     }
@@ -748,7 +765,7 @@ async function unquotedBaseKubectlPath(context: Context): Promise<string> {
     return bin;
 }
 
-async function baseKubectlPath(context: Context): Promise<string> {
+async function baseKubectlPath(context: Context): Promise<string | undefined> {
     let bin = await unquotedBaseKubectlPath(context);
     if (bin && bin.includes(' ')) {
         bin = `"${bin}"`;
@@ -808,8 +825,8 @@ function killProcessCallback(): (process: ChildProcess) => void {
     };
 }
 
-async function path(context: Context): Promise<string> {
+async function path(context: Context): Promise<string | undefined> {
     const bin = context.pathfinder ? await context.pathfinder() :
         (context.binFound ? context.binPath : await unquotedBaseKubectlPath(context));
-    return binutil.execPath(context.shell, bin);
+    return bin && binutil.execPath(context.shell, bin);
 }

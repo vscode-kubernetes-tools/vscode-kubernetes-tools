@@ -98,7 +98,7 @@ If you want to skip TLS verification for a particular cluster, you can edit your
 
 By default, the extension connects to your current cluster in the background as soon as it loads (when you open a YAML or Helm file). It does this to load YAML schemas for the cluster, check for recommended extensions, and record the cluster type for telemetry. If your kubeconfig signs in through a credential plugin such as `kubelogin`, each of these connections can start a sign-in.
 
-To connect only when you use the extension, set `vscode-kubernetes.cluster-connection` to `on-demand` (Settings › Extensions › Kubernetes, or search `cluster-connection`). The extension then connects once you select **Connect to cluster** in the Clusters view or run a Kubernetes command. Until then, YAML files use the built-in schema, and files that are already open keep it until you reopen them.
+Set `vscode-kubernetes.cluster-connection` to `on-demand` to delay background work until you select **Connect to cluster** in the Clusters view or a Kubernetes command successfully queries the cluster. Local kubeconfig changes and cancelled commands do not connect. Until you connect, the public kubectl and Helm APIs return `undefined` instead of launching processes. YAML files use the built-in schema and keep it until you reopen them.
 
 While disconnected, the Clusters view lists local contexts alongside a **Connect to cluster** item (including when already visible on startup), and resource lists and watches wait until you connect. Restored Kubernetes resource or Helm release tabs can still connect to load their contents. Local kubeconfig reads can still use an installed or cached `kubectl` without contacting the cluster to infer its version.
 

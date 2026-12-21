@@ -332,7 +332,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
         registerTelemetry(context),
 
         treeProvider.initialize(),
-        activeContextTracker.activeChanged(() => treeProvider.clearWatches())
+        activeContextTracker.activeChanged(() => treeProvider.clearWatches()),
+        clusterAccess.onDidBlock(clearSwagger),
+        activeContextTracker.activeChanged(clearSwagger),
+        onDidChangeKubeconfigEmitter.event(clearSwagger)
     ];
 
     telemetry.invalidateClusterType(undefined, kubectl);
@@ -409,15 +412,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
         context.subscriptions.push(element);
     });
 
-    activeContextTracker.activeChanged(async (context) => {
+    const checkNotice = () => showClusterConnectionNotice(context).catch((err) => console.log(`Cluster connection notice failed: ${err}`));
+    activeContextTracker.activeChanged(async (name) => {
+        checkNotice();
         const currentContext = await getCurrentContext(kubectl, { silent: true });
         if (!currentContext) { return; }
-        updateStatusBarItem(activeContextStatusBarItem, context!, `${currentContext.contextName}\nCluster: ${currentContext.clusterName}`, !config.isContextStatusBarDisabled());
-    });
+        updateStatusBarItem(activeContextStatusBarItem, name!, `${currentContext.contextName}\nCluster: ${currentContext.clusterName}`, !config.isContextStatusBarDisabled());
+    }, undefined, context.subscriptions);
 
     kubectlUtils.onDidChangeNamespaceEmitter.event((namespace) => {
         updateStatusBarItem(activeNamespaceStatusBarItem, namespace, 'Current active namespace', !config.isNamespaceStatusBarDisabled());
-    });
+    }, undefined, context.subscriptions);
     const currentNS = await kubectlUtils.currentNamespace(kubectl);
     updateStatusBarItem(activeNamespaceStatusBarItem, currentNS, 'Current active namespace', !config.isNamespaceStatusBarDisabled());
 
@@ -426,7 +431,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
     vscode.workspace.registerTextDocumentContentProvider(configmaps.uriScheme, configMapProvider);
 
     recommendExtensions(kubectl, context);
-    showClusterConnectionNotice(context).catch((err) => console.log(`Cluster connection notice failed: ${err}`));
+    checkNotice();
 
     return apiBroker(clusterProviderRegistry, kubectl, portForwardStatusBarManager, treeProvider, cloudExplorer, localTunnelDebugger, onDidChangeKubeconfigEmitter, activeContextTracker, kubectlUtils.onDidChangeNamespaceEmitter);
 }
@@ -441,11 +446,7 @@ function registerCommand(command: string, callback: (...args: any[]) => any): vs
     if (!isKubernetesCommand(command)) {
         return vscode.commands.registerCommand(command, wrappedCallback);
     }
-    // Running a Kubernetes command allows background cluster work.
-    return vscode.commands.registerCommand(command, (...args: any[]) => {
-        clusterAccess.noteExplicitUse();
-        return wrappedCallback(...args);
-    });
+    return vscode.commands.registerCommand(command, (...args: any[]) => clusterAccess.runCommand(() => wrappedCallback(...args)));
 }
 
 function registerTelemetry(context: vscode.ExtensionContext): vscode.Disposable {
@@ -551,37 +552,45 @@ function findParentJson(document: vscode.TextDocument, line: number): number {
     return line;
 }
 
-async function explain(obj: any, field: string): Promise<string | null> {
-    return new Promise<string | null>((resolve) => {
-        if (!obj.kind) {
-            vscode.window.showErrorMessage("Not a Kubernetes API Object!");
-            resolve(null);
-        }
-
-        let ref = obj.kind;
-        if (field && field.length > 0) {
-            ref = `${ref}.${field}`;
-        }
-
-        if (!swaggerSpecPromise) {
-            swaggerSpecPromise = explainer.readSwagger();
-        }
-
-        swaggerSpecPromise.then(
-            (s) => {
-                if (s) {
-                    resolve(explainer.readExplanation(s, ref));
-                }
-            },
-            (err) => {
-                vscode.window.showErrorMessage(`Explain failed: ${err}`);
-                swaggerSpecPromise = null;
-                resolve(null);
-            });
-    });
+function clearSwagger(): void {
+    swaggerSpecPromise = null;
 }
 
-function explainActiveWindow() {
+export async function explainSwagger(explicit = false): Promise<explainer.SwaggerModel | undefined> {
+    const allowed = clusterAccess.captureAccess(explicit);
+    if (!allowed()) {
+        return undefined;
+    }
+    const request = swaggerSpecPromise ??= explainer.readSwagger(allowed);
+    try {
+        const model = await request;
+        if (allowed() && request === swaggerSpecPromise) {
+            if (model) {
+                clusterAccess.requestSucceeded('explain');
+            } else {
+                clearSwagger();
+            }
+            return model;
+        }
+    } catch (err) {
+        if (allowed() && request === swaggerSpecPromise) {
+            clearSwagger();
+            vscode.window.showErrorMessage(`Explain failed: ${err}`);
+        }
+    }
+    return undefined;
+}
+
+async function explain(obj: any, field: string): Promise<string | null> {
+    if (!obj.kind) {
+        vscode.window.showErrorMessage("Not a Kubernetes API Object!");
+        return null;
+    }
+    const model = await explainSwagger();
+    return model ? explainer.readExplanation(model, field ? `${obj.kind}.${field}` : obj.kind) : null;
+}
+
+async function explainActiveWindow() {
     const editor = vscode.window.activeTextEditor;
     const bar = initStatusBar();
 
@@ -595,9 +604,7 @@ function explainActiveWindow() {
     if (explainActive) {
         vscode.window.showInformationMessage('Kubernetes API explain activated.');
         bar.show();
-        if (!swaggerSpecPromise) {
-            swaggerSpecPromise = explainer.readSwagger();
-        }
+        await explainSwagger(true);
     } else {
         vscode.window.showInformationMessage('Kubernetes API explain deactivated.');
         bar.hide();
@@ -2317,15 +2324,14 @@ async function useContextKubernetes(explorerNode: ClusterExplorerNode) {
     if (explorerNode && explorerNode.nodeType === explorer.NODE_TYPES.context) {
         const contextObj = explorerNode.kubectlContext;
         const targetContext = contextObj.contextName;
-        setContextKubernetes(targetContext);
-        return;
+        return setContextKubernetes(targetContext);
     }
 
     const contexts = await kubectlUtils.getContexts(kubectl, { silent: false });  // TODO: turn it silent, cascade errors, and provide an error node
     const inactiveContexts = contexts.filter((context) => !context.active).map((context) => context.contextName);
     const selected = await vscode.window.showQuickPick(inactiveContexts, { placeHolder: 'Pick the context you want to switch to' });
     if (selected) {
-        setContextKubernetes(selected);
+        await setContextKubernetes(selected);
     }
 }
 

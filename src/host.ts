@@ -60,7 +60,7 @@ export interface ProcessTerminalOptions {
 }
 
 export interface ProcessTerminalExecution {
-    readonly completed: Promise<void>;
+    readonly completed: Promise<number | undefined | void>;
     terminate(): void;
 }
 
@@ -269,10 +269,10 @@ async function runProcessInTerminal(options: ProcessTerminalOptions, signal?: Ab
     }
     let terminal: vscode.Terminal | undefined;
     let closeListener: vscode.Disposable | undefined;
-    let resolveCompleted!: () => void;
+    let resolveCompleted!: (code?: number) => void;
     let settled = false;
-    const completed = new Promise<void>((resolve) => { resolveCompleted = resolve; });
-    const complete = () => {
+    const completed = new Promise<number | undefined>((resolve) => { resolveCompleted = resolve; });
+    const complete = (code?: number) => {
         closeListener?.dispose();
         closeListener = undefined;
         signal?.removeEventListener('abort', terminate);
@@ -281,7 +281,7 @@ async function runProcessInTerminal(options: ProcessTerminalOptions, signal?: Ab
             return;
         }
         settled = true;
-        resolveCompleted();
+        resolveCompleted(code);
     };
     const terminate = () => {
         try {
@@ -298,7 +298,7 @@ async function runProcessInTerminal(options: ProcessTerminalOptions, signal?: Ab
         terminal = vscode.window.createTerminal(launch.terminalOptions);
         closeListener = vscode.window.onDidCloseTerminal((closedTerminal) => {
             if (closedTerminal === terminal) {
-                complete();
+                complete(closedTerminal.exitStatus?.code);
             }
         });
         if (signal?.aborted) {

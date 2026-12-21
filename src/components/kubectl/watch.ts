@@ -1,15 +1,10 @@
 import * as kubernetes from '@kubernetes/client-node';
 import { loadKubeconfig } from './kubeconfig';
 
-interface InactiveWatch {
-    readonly active: false;
-}
-interface ActiveWatch {
-    readonly active: true;
+interface Watch {
     readonly request: AbortController;
     readonly id: symbol;
 }
-type Watch = InactiveWatch | ActiveWatch;
 
 export class WatchManager {
     private static mng: WatchManager;
@@ -25,7 +20,7 @@ export class WatchManager {
     }
 
     public async addWatch(id: string, apiUri: string, params: any, callback: (phase: string, obj: any) => void, isAllowed: () => boolean): Promise<void> {
-        if (!id || !isAllowed() || this.starting.has(id) || this.watchers.get(id)?.active) {
+        if (!id || !isAllowed() || this.starting.has(id) || this.watchers.has(id)) {
             return;
         }
 
@@ -43,24 +38,18 @@ export class WatchManager {
     private async startWatch(id: string, apiUri: string, params: any, callback: (phase: string, obj: any) => void,
         startup: symbol, isAllowed: () => boolean): Promise<void> {
         const canStart = () => isAllowed() && this.starting.get(id) === startup;
-        const isCurrent = () => {
-            const watch = this.watchers.get(id);
-            return isAllowed() && watch?.active && watch.id === startup;
-        };
+        const isCurrent = () => isAllowed() && this.watchers.get(id)?.id === startup;
         const kc = await loadKubeconfig();
         if (!canStart()) {
             return;
         }
         const kcWatch = new kubernetes.Watch(kc);
-        const restartWatchOnConnectionError = (err: any) => {
-                    // Error: read ECONNRESET
-                    // at TLSWrap.onStreamRead (internal/stream_base_commons.js:183:27)
-                    if (isCurrent() && err &&
-                        (err as Error).name === "ECONNRESET") {
-                        this.removeWatch(id);
-                        this.addWatch(id, apiUri, params, callback, isAllowed);
-                    }
-                };
+        const restartWatchOnConnectionError = (err: NodeJS.ErrnoException | null) => {
+            if (isCurrent() && (err?.code === 'ECONNRESET' || err?.name === 'ECONNRESET')) {
+                this.removeWatch(id);
+                this.addWatch(id, apiUri, params, callback, isAllowed);
+            }
+        };
         const req: AbortController = await kcWatch.watch(apiUri, params, (phase, obj) => {
             if (canStart() || isCurrent()) {
                 callback(phase, obj);
@@ -70,35 +59,18 @@ export class WatchManager {
             req.abort();
             return;
         }
-        this.watchers.set(id, { active: true, request: req, id: startup });
+        this.watchers.set(id, { request: req, id: startup });
     }
 
     public removeWatch(id: string) {
         this.starting.delete(id);
-        if (!id || !this.watchers.has(id)) {
-            return;
-        }
-        if (this.watchers.has(id) && !(this.watchers.get(id) as Watch).active) {
-            return;
-        }
         const watcher = this.watchers.get(id);
-        this.watchers.set(id, { active: false });
-        if (watcher && watcher.active) {
-            watcher.request.abort();
-        }
+        this.watchers.delete(id);
+        watcher?.request.abort();
     }
 
-    public pause(): void {
+    public clear(): void {
         this.starting.clear();
         this.watchers.forEach((_value, id) => this.removeWatch(id));
-    }
-
-    public clear() {
-        this.pause();
-        this.watchers.clear();
-    }
-
-    public existsWatch(id: string) {
-        return id && this.watchers.has(id);
     }
 }

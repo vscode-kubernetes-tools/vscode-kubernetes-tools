@@ -1,7 +1,7 @@
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import {
-    NOTICE_CHECKED_KEY, OPEN_SETTING_ACTION, SWITCH_ACTION, showClusterConnectionNotice
+    OPEN_SETTING_ACTION, SWITCH_ACTION, showClusterConnectionNotice
 } from '../../../../src/components/clusteraccess/cluster-connection-notice';
 import * as config from '../../../../src/components/config/config';
 import * as kubectlModule from '../../../../src/kubectl';
@@ -62,7 +62,7 @@ suite('On-demand cluster connection: one-time notice', () => {
         sinon.assert.calledOnceWithExactly(kubectl.invokeCommandArgs, ['config', 'view', '-o', 'json']);
         sinon.assert.calledOnce(kubectl.dispose);
         sinon.assert.calledOnceWithExactly(info, sinon.match.string, SWITCH_ACTION, OPEN_SETTING_ACTION);
-        sinon.assert.calledWithExactly(context.globalState.setKeysForSync as sinon.SinonStub, [NOTICE_CHECKED_KEY]);
+        sinon.assert.notCalled(context.globalState.setKeysForSync as sinon.SinonStub);
     });
 
     test('switches to on-demand when chosen', async () => {
@@ -85,14 +85,14 @@ suite('On-demand cluster connection: one-time notice', () => {
         sinon.assert.notCalled(setOnDemand);
     });
 
-    test('stays silent for contexts without a credential plugin and does not check again', async () => {
+    test('still offers the notice after switching from token to exec authentication', async () => {
         readsKubeconfig(kubeconfigWithUser(TOKEN_USER));
 
         await run();
-        await run();
-
-        sinon.assert.calledOnce(kubectl.invokeCommandArgs);
         sinon.assert.notCalled(info);
+        readsKubeconfig(kubeconfigWithUser(EXEC_USER));
+        await run();
+        sinon.assert.calledOnce(info);
     });
 
     test('does nothing when the user has already chosen a cluster connection mode', async () => {

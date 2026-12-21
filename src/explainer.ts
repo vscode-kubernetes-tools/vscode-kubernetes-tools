@@ -12,11 +12,14 @@ export interface SwaggerModel {
     readonly definitions: any[];
 }
 
-export async function readSwagger(): Promise<SwaggerModel | undefined> {
-    return readSwaggerCore(await loadKubeconfig());
+export async function readSwagger(isAllowed: () => boolean): Promise<SwaggerModel | undefined> {
+    return readSwaggerCore(await loadKubeconfig(), isAllowed);
 }
 
-export async function readSwaggerCore(kc: kubernetes.KubeConfig): Promise<SwaggerModel | undefined> {
+export async function readSwaggerCore(kc: kubernetes.KubeConfig, isAllowed: () => boolean): Promise<SwaggerModel | undefined> {
+  if (!isAllowed()) {
+    return undefined;
+  }
   const currentCluster = kc.getCurrentCluster();
   if (!currentCluster) {
     return undefined;
@@ -26,7 +29,10 @@ export async function readSwaggerCore(kc: kubernetes.KubeConfig): Promise<Swagge
 
   // Prepare HTTPS options and agent
   const httpsOptions: https.AgentOptions = {};
-  kc.applyToHTTPSOptions(httpsOptions);
+  await kc.applyToHTTPSOptions(httpsOptions);
+  if (!isAllowed()) {
+    return undefined;
+  }
   const agent = new https.Agent(httpsOptions);
 
   // Configure fetch request
@@ -43,7 +49,7 @@ export async function readSwaggerCore(kc: kubernetes.KubeConfig): Promise<Swagge
     }
 
     const json = await res.json();
-    return json as SwaggerModel;
+    return isAllowed() ? json as SwaggerModel : undefined;
   } catch (error: any) {
     console.error("Failed to fetch swagger.json:", error.message);
     throw error;

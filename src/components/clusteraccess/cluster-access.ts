@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { AsyncLocalStorage } from 'async_hooks';
 import { CLUSTER_CONNECTION_SETTING, isOnDemandClusterConnection } from '../config/config';
 
 // Tracks whether background cluster access is allowed.
@@ -8,6 +9,7 @@ export class ClusterAccessGate {
     private usedExplicitly = false;
     private allowed: boolean;
     private accessGeneration = 0;
+    private readonly foreground = new AsyncLocalStorage<number>();
 
     // Fires when access goes from blocked to allowed.
     readonly onDidAllow = this.onDidAllowEmitter.event;
@@ -21,10 +23,22 @@ export class ClusterAccessGate {
         return this.usedExplicitly || !this.isOnDemand();
     }
 
-    captureAccess(): () => boolean {
+    captureAccess(explicit = false): () => boolean {
         const generation = this.accessGeneration;
-        const allowed = this.isAllowed();
-        return () => allowed && generation === this.accessGeneration && this.isAllowed();
+        const foreground = explicit && this.foreground.getStore() === generation;
+        const allowed = foreground || this.isAllowed();
+        return () => allowed && generation === this.accessGeneration && (foreground || this.isAllowed());
+    }
+
+    // Tracks foreground requests even when a command returns before its process finishes.
+    runCommand<T>(callback: () => T): T {
+        return this.isAllowed() ? callback() : this.foreground.run(this.accessGeneration, callback);
+    }
+
+    requestSucceeded(command: string): void {
+        if (this.foreground.getStore() === this.accessGeneration && !/^\s*(config|version)(\s|$)/.test(command)) {
+            this.noteExplicitUse();
+        }
     }
 
     // Allows background cluster work for the current on-demand session.

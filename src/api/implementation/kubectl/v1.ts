@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 
 import { KubectlV1 } from "../../contract/kubectl/v1";
 import { Kubectl } from "../../../kubectl";
+import { clusterAccess } from '../../../components/clusteraccess/cluster-access';
 import { ChildProcess } from 'child_process';
 import { PortForwardStatusBarManager } from '../../../components/kubectl/port-forward-ui';
 
@@ -13,12 +14,15 @@ class KubectlV1Impl implements KubectlV1 {
     constructor(private readonly kubectl: Kubectl, private readonly portForwardStatusBarManager: PortForwardStatusBarManager) {}
 
     invokeCommand(command: string): Promise<KubectlV1.ShellResult | undefined> {
-        return this.kubectl.legacyInvokeAsync(command);
+        return clusterAccess.isAllowed() ? this.kubectl.legacyInvokeAsync(command) : Promise.resolve(undefined);
     }
 
     // TODO: move into core kubectl module
     // And/or convert to invokeBackground API and make portForward a wrapper over that
     async portForward(podName: string, podNamespace: string | undefined, localPort: number, remotePort: number, options: KubectlV1.PortForwardOptions): Promise<vscode.Disposable | undefined> {
+        if (!clusterAccess.isAllowed()) {
+            return undefined;
+        }
         const nsarg = podNamespace ? ['--namespace', podNamespace] : [];
         const cmd = ['port-forward', podName, `${localPort}:${remotePort}`, ...nsarg];
         const pfProcess = await this.kubectl.legacySpawnAsChild(cmd);

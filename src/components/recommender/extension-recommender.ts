@@ -45,7 +45,8 @@ export async function recommendExtensions(kubectl: Kubectl, context: vscode.Exte
         || ignoreK8sRecommendations()) {
         return;
     }
-    if (!clusterAccess.isAllowed()) {
+    const allowed = clusterAccess.captureAccess();
+    if (!allowed()) {
         const listener = clusterAccess.onDidAllow(() => {
             listener.dispose();
             recommendExtensions(kubectl, context);
@@ -68,7 +69,9 @@ export async function recommendExtensions(kubectl: Kubectl, context: vscode.Exte
             }
         }
 
-        recommendExtensionsToUser(Array.from(extensionToPromote.values()));
+        if (allowed()) {
+            await recommendExtensionsToUser(Array.from(extensionToPromote.values()));
+        }
     } catch (err) {
         // ignore
     }

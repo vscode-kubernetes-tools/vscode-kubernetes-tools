@@ -15,7 +15,6 @@ import { Host } from '../../host';
 import { mkdirp } from 'mkdirp';
 import { platformUrlString, formatBin, platformArch, vsKubernetesFolder } from '../installer/installationlayout';
 import * as installer from '../installer/installer';
-import { ExecResult } from '../../binutilplusplus';
 
 const AUTO_VERSION_CACHE_FILE = getCachePath(shell);  // TODO: awkward that we're using a hardwired shell here but parameterising it elsewhere
 const AUTO_VERSION_CACHE = new FileBacked<ClusterVersionCache>(fs, AUTO_VERSION_CACHE_FILE, defaultClusterVersionCache);
@@ -31,26 +30,32 @@ export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host
         await mkdirp(getBasePath(shell));
     }
 
-    const bootstrapperKubectl = await ensureBootstrapperKubectl(kubectl, shell, host);
-    if (!bootstrapperKubectl) {
+    if (!isAllowed()) {
+        return undefined;
+    }
+    const bootstrapperKubectl = await ensureBootstrapperKubectl(kubectl, shell, host, isAllowed);
+    if (!bootstrapperKubectl || !isAllowed()) {
         return undefined;
     }
 
     const context = await getCurrentContext(bootstrapperKubectl, { silent: true });
-    if (!context) {
+    if (!context || !isAllowed()) {
         return undefined;
     }
     const serverVersion = await getServerVersion(bootstrapperKubectl, context.contextName, isAllowed);
-    if (!serverVersion) {
+    if (!serverVersion || !isAllowed()) {
         return undefined;
     }
     if (!(await gotKubectlVersion(shell, serverVersion))) {
+        if (!isAllowed()) {
+            return undefined;
+        }
         const downloaded = await downloadKubectlVersion(shell, host, serverVersion);
         if (!downloaded) {
             return undefined;
         }
     }
-    return kubectlVersionPath(shell, serverVersion);
+    return isAllowed() ? kubectlVersionPath(shell, serverVersion) : undefined;
 }
 
 function getBasePath(shell: Shell): string {
@@ -102,15 +107,11 @@ function kubectlVersionPath(shell: Shell, serverVersion: string): string | undef
     return path.join(getBasePath(shell), serverVersion, binPath);
 }
 
-async function ensureCacheIsForCurrentKubeconfig(): Promise<void> {
+async function ensureCacheIsForCurrentKubeconfig(isAllowed: () => boolean): Promise<void> {
     const kubeconfigHashText = await getKubeconfigPathHash();
-    if (!kubeconfigHashText) {
-        AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: undefined, versions: {} });
-        return;
-    }
     const cacheKubeconfigHashText = (await AUTO_VERSION_CACHE.get()).derivedFromKubeconfig;
-    if (kubeconfigHashText !== cacheKubeconfigHashText) {
-        AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: kubeconfigHashText, versions: {} });
+    if (isAllowed() && (!kubeconfigHashText || kubeconfigHashText !== cacheKubeconfigHashText)) {
+        await AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: kubeconfigHashText, versions: {} });
     }
 }
 
@@ -137,7 +138,7 @@ async function getKubeconfigPathHash(): Promise<string | undefined> {
 }
 
 async function getServerVersion(kubectl: Kubectl, context: string, isAllowed: () => boolean): Promise<string | undefined> {
-    await ensureCacheIsForCurrentKubeconfig();
+    await ensureCacheIsForCurrentKubeconfig(isAllowed);
     const cachedVersions = await AUTO_VERSION_CACHE.get();
     if (!isAllowed()) {
         return undefined;
@@ -145,15 +146,15 @@ async function getServerVersion(kubectl: Kubectl, context: string, isAllowed: ()
     if (cachedVersions.versions[context]) {
         return cachedVersions.versions[context];
     }
-    const versionInfo = await kubectl.readJSON<any>('version -o json');
-    if (ExecResult.failed(versionInfo)) {
+    const versionInfo = await kubectl.asJsonArgs<{ serverVersion?: { gitVersion: string } }>(['version', '-o', 'json']);
+    if (!isAllowed() || !succeeded(versionInfo)) {
         return undefined;
     }
-    if (versionInfo.result && versionInfo.result.serverVersion) {
-        const serverVersion: string = versionInfo.result.serverVersion.gitVersion;
+    const serverVersion = versionInfo.result?.serverVersion?.gitVersion;
+    if (serverVersion) {
         cachedVersions.versions[context] = serverVersion;
         await AUTO_VERSION_CACHE.update(cachedVersions);
-        return serverVersion;
+        return isAllowed() ? serverVersion : undefined;
     }
     return undefined;
 }
@@ -162,11 +163,14 @@ function defaultClusterVersionCache(): ClusterVersionCache {
     return { derivedFromKubeconfig: undefined, versions: {} };
 }
 
-async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host): Promise<Kubectl | undefined> {
+async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host, isAllowed: () => boolean): Promise<Kubectl | undefined> {
     if (await naiveKubectl.ensurePresent({ silent: true })) {
         return naiveKubectl;
     }
 
+    if (!isAllowed()) {
+        return undefined;
+    }
     // There's no kubectl where we were hoping to find one. Is there one in
     // the autoversion directory?
     const existingKubectl = findCachedKubectl(shell);
@@ -193,7 +197,7 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
 export function findCachedKubectl(shell: Shell): string | undefined {
     const baseFolder = getBasePath(shell);
     const binName = formatBin('kubectl', shell.platform());
-    if (!binName || !fs.existsSync(baseFolder)) {
+    if (!binName || !path.isAbsolute(baseFolder) || !fs.existsSync(baseFolder)) {
         return undefined;
     }
     return fs.dirSync(baseFolder)

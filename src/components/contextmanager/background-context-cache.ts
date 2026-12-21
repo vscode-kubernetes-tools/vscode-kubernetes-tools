@@ -18,14 +18,15 @@ export class BackgroundContextCache<T> {
 
     public active(): T {
         const activeContext = this.activeContextTracker.active();
-        if (!activeContext) {
+        const isAllowed = this.captureAccess();
+        if (!activeContext || !isAllowed()) {
             return this.fallbackValue;
         }
         const result = this.cache.get(activeContext);
         if (result) {
             return result;
         }
-        this.updateCache(activeContext);
+        this.updateCache(activeContext, isAllowed);
         return this.fallbackValue;
     }
 
@@ -37,8 +38,7 @@ export class BackgroundContextCache<T> {
         }
     }
 
-    private async updateCache(activeContextName: string): Promise<void> {
-        const isAllowed = this.captureAccess();
+    private async updateCache(activeContextName: string, isAllowed = this.captureAccess()): Promise<void> {
         if (!isAllowed() || this.activeUpdates.get(activeContextName)?.()) {
             return;
         }
