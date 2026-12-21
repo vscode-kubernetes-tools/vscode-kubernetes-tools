@@ -74,6 +74,7 @@
 		},
 		"gotpl-expressions": {
 			"patterns": [
+				{"include": "#parens"},
 				{"include": "#keywords"},
 				{"include": "#variables"},
 				{"include": "#chars"},
@@ -82,15 +83,43 @@
 				{"include": "#operators"},
 				{"include": "#values"},
 				{"include": "#support"},
+				{"include": "#builtins"},
 				{"include": "#types"}
 			]
 		},
 
+		"parens": {
+			"begin": "\\(",
+			"beginCaptures": {"0": {"name": "punctuation.section.parens.begin.helm"}},
+			"end": "\\)|(?=-?}})",
+			"endCaptures": {"0": {"name": "punctuation.section.parens.end.helm"}},
+			"patterns": [{"include": "#gotpl-expressions"}]
+		},
+		"builtins": {
+			"patterns": [
+				{
+					"name": "support.function.builtin.helm",
+					"match": "\\b(len|index|slice|print|printf|println|html|js|urlquery|call)\\b"
+				},
+				{
+					"name": "support.function.helm",
+					"match": "\\b(tpl|required|toYaml|fromYaml|fromYamlArray|toJson|fromJson|fromJsonArray|toToml|lookup)\\b"
+				}
+			]
+		},
 		"keywords": {
-			"patterns": [{
-				"name": "keyword.control.helm",
-				"match": "\\b(if|else|range|define|template|include|end|block|with)\\b"
-			}
+			"patterns": [
+				{
+					"match": "\\b(define|template|block|include)\\b(?:\\s+(\"(?:[^\"\\\\]|\\\\.)*\"))?",
+					"captures": {
+						"1": {"name": "keyword.control.template.helm"},
+						"2": {"name": "entity.name.function.template.helm", "patterns": [{"include": "#strings"}]}
+					}
+				},
+				{
+					"name": "keyword.control.helm",
+					"match": "\\b(if|else|range|end|with|break|continue)\\b"
+				}
 			]
 		},
 		"chars": {
@@ -126,7 +155,7 @@
 		"variables": {
 			"patterns": [
 				{
-					"match": "((\\$)[\\w_]+)",
+					"match": "((\\$)[\\w_]*)",
 					"captures": {
 						"1": {"name": "variable.other.userVariable"},
 						"2": {"name": "punctuation.definition.variable.userVariable"}
@@ -150,8 +179,20 @@
 					"name": "keyword.operator.assignment"
 				},
 				{
+					"match": "=",
+					"name": "keyword.operator.assignment"
+				},
+				{
 					"match": "\\|",
 					"name": "keyword.operator.pipe"
+				},
+				{
+					"match": "\\b(and|or|not)\\b",
+					"name": "keyword.operator.logical.helm"
+				},
+				{
+					"match": "\\b(eq|ne|lt|le|gt|ge)\\b",
+					"name": "keyword.operator.comparison.helm"
 				},
 				{
 					"match": "\\,",
@@ -164,6 +205,10 @@
 				{
 					"name": "constant.numeric",
 					"match": "\\b\\-?(\\d+(\\.\\d+)?)\\b"
+				},
+				{
+					"name": "constant.language.helm",
+					"match": "\\b(true|false|nil)\\b"
 				}
 			]
 		},

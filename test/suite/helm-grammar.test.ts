@@ -141,4 +141,67 @@ after: value`;
         assert.ok(scopes[1][0].includes('entity.name.tag.yaml'));
         assert.ok(scopes[1][7].includes('string.unquoted.plain.out.yaml'));
     });
+
+    suite("scopes inside actions", () => {
+        // Scopes at the first occurrence of `needle` in a one-line `line`, `offset` characters into it.
+        function scopeOf(line: string, needle: string, offset = 0): string[] {
+            const column = line.indexOf(needle);
+            assert.ok(column >= 0, `'${needle}' should be in '${line}'`);
+            return scopesAt(line)[0][column + offset];
+        }
+
+        test("named templates stay keyword.control, with their own sub-scope and their name tagged", () => {
+            const line = '{{ include "chart.labels" . }}{{ define "chart.name" }}{{ template "x" . }}{{ block "y" . }}{{ end }}';
+            for (const word of ['include', 'define', 'template', 'block']) {
+                assert.ok(scopeOf(line, word).includes('keyword.control.template.helm'), word);
+            }
+            const name = scopeOf(line, 'chart.labels');
+            assert.ok(name.includes('entity.name.function.template.helm'));
+            assert.ok(name.includes('string.quoted.double.helm'), 'the name is still a string, so themes keep its colour');
+            assert.ok(scopeOf(line, 'end').includes('keyword.control.helm'));
+        });
+
+        test("control flow includes break and continue", () => {
+            const line = '{{ range .Values.items }}{{ if .skip }}{{ continue }}{{ else }}{{ break }}{{ end }}{{ end }}';
+            for (const word of ['range', 'if', 'continue', 'else', 'break', 'end']) {
+                assert.ok(scopeOf(line, word).includes('keyword.control.helm'), word);
+            }
+        });
+
+        test("logical and comparison functions", () => {
+            const line = '{{ if and .Values.a (or (eq .Values.mode "x") (not .Values.off)) (ne 1 2) (lt 1 2) (ge 2 1) }}';
+            for (const word of ['and', 'or', 'not']) {
+                assert.ok(scopeOf(line, word).includes('keyword.operator.logical.helm'), word);
+            }
+            for (const word of ['eq', 'ne', 'lt', 'ge']) {
+                assert.ok(scopeOf(line, `(${word} `, 1).includes('keyword.operator.comparison.helm'), word);
+            }
+        });
+
+        test("Go and Helm built-in functions", () => {
+            const line = '{{ printf "%s" (len .Values.list) | tpl . | toYaml | required "x" }}{{ lookup "v1" "Pod" "" "" }}';
+            assert.ok(scopeOf(line, 'printf').includes('support.function.builtin.helm'));
+            assert.ok(scopeOf(line, 'len').includes('support.function.builtin.helm'));
+            for (const word of ['tpl', 'toYaml', 'required', 'lookup']) {
+                assert.ok(scopeOf(line, word).includes('support.function.helm'), word);
+            }
+            assert.ok(scopeOf('{{ .Values.x | nindent 4 }}', 'nindent').includes('support.function.sprig'), 'Sprig functions keep their scope');
+        });
+
+        test("parentheses, constants, bare $ and =", () => {
+            const line = '{{ $ok = (default true .Values.on) }}{{ if eq $.Values.x nil }}{{ end }}';
+            assert.ok(scopeOf(line, '(').includes('punctuation.section.parens.begin.helm'));
+            assert.ok(scopeOf(line, ')').includes('punctuation.section.parens.end.helm'));
+            assert.ok(scopeOf(line, 'true').includes('constant.language.helm'));
+            assert.ok(scopeOf(line, 'nil').includes('constant.language.helm'));
+            assert.ok(scopeOf(line, '$.').includes('variable.other.userVariable'));
+            assert.ok(scopeOf(line, ' = ', 1).includes('keyword.operator.assignment'));
+        });
+
+        test("an unclosed parenthesis still ends with its action", () => {
+            const text = 'a: {{ (default "x" .Values.y }}\nb: value';
+            assertActionsHighlighted(text);
+            assert.ok(scopesAt(text)[1][0].includes('entity.name.tag.yaml'));
+        });
+    });
 });
