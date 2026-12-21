@@ -146,13 +146,22 @@ export function monitorForAuthPrompt(proc: ChildProcess, onAuthPrompt?: () => vo
     }
 
     let authPromptDetected = false;
+    let authPromptLinePending = false;
     let stderrBuffer = '';
-    const inspect = (text: string) => {
+    const inspect = (text: string, completeLine: boolean) => {
+        // Detect authentication immediately to extend startup deadlines, but keep
+        // displaying the prompt as later chunks supply the device code.
+        if (authPromptLinePending) {
+            kubeChannel.showOutput(text.slice(-4096), 'Authentication Required');
+            authPromptLinePending = !completeLine;
+            return;
+        }
         const matchIndex = text.search(AUTH_PROMPT_PATTERN);
         if (matchIndex < 0 || authPromptDetected) {
             return;
         }
         authPromptDetected = true;
+        authPromptLinePending = !completeLine;
         onAuthPrompt?.();
         const start = Math.max(0, matchIndex - 1024);
         kubeChannel.showOutput(text.slice(start, start + 4096), 'Authentication Required');
@@ -172,11 +181,13 @@ export function monitorForAuthPrompt(proc: ChildProcess, onAuthPrompt?: () => vo
             const line = stderrBuffer.slice(0, newlineIndex + 1);
             stderrBuffer = stderrBuffer.slice(newlineIndex + 1);
 
-            inspect(line);
+            inspect(line, true);
 
             newlineIndex = stderrBuffer.indexOf('\n');
         }
-        inspect(stderrBuffer);
+        if (stderrBuffer) {
+            inspect(stderrBuffer, false);
+        }
         stderrBuffer = stderrBuffer.slice(-4096);
     });
 

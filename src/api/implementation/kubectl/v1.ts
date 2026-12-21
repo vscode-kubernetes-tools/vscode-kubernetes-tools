@@ -56,7 +56,7 @@ class KubectlV1Impl implements KubectlV1 {
         }
         const pfProcess = result.childProcess;
 
-        const forwarding = await waitForOutput(pfProcess, /Forwarding\s+from\s+127\.0\.0\.1:/, authPrompt);
+        const forwarding = await waitForOutput(pfProcess, /Forwarding\s+from\s+(?:127\.0\.0\.1|\[::1\]):/, authPrompt);
 
         if (forwarding === WaitForOutputResult.Success) {
             const onTerminate: (() => (void | boolean))[] = [ () => pfProcess.kill() ];

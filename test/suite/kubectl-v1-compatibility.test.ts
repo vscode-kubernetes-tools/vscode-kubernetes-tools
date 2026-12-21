@@ -113,6 +113,25 @@ suite('Kubectl v1 compatibility', () => {
         sinon.assert.notCalled(child.kill);
     });
 
+    test('recognizes IPv6-only readiness split across chunks without timing out', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = childProcess();
+        const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
+        const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'default', 9000, 80);
+        child.stdout.write('Forwarding from [::');
+        child.stdout.write('1]:9000 -> 80\n');
+
+        await clock.tickAsync(15001);
+
+        const forwarding = await result;
+        assert.ok(forwarding);
+        sinon.assert.notCalled(child.kill);
+        assert.strictEqual(child.stdout.listenerCount('data'), 0);
+        forwarding.dispose();
+        sinon.assert.calledOnce(child.kill);
+    });
+
     test('preserves an empty namespace as omitted', async () => {
         const child = childProcess();
         const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });

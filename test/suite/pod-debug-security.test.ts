@@ -358,6 +358,27 @@ suite('Pod and debug command security', () => {
         clock.tick(1000);
     });
 
+    for (const ending of ['\n', '']) {
+        test(`displays the complete authentication prompt across chunks ${ending ? 'with' : 'without'} a newline`, () => {
+            const clock = sandbox.useFakeTimers();
+            const warning = sandbox.stub(window, 'showWarningMessage').resolves(undefined);
+            const output = kubeChannel.showOutput as sinon.SinonStub;
+            const detected = sandbox.stub();
+            const child = fakeChild();
+            shellModule.monitorForAuthPrompt(child as unknown as ChildProcess, detected);
+            const prefix = 'To sign in, open https://microsoft.com/devicelogin';
+            child.stderr.write(prefix);
+            sinon.assert.calledOnce(detected);
+            child.stderr.write(' and enter the code ABC');
+            child.stderr.write(`123XYZ to authenticate.${ending}`);
+
+            sinon.assert.calledWithExactly(output, `${prefix} and enter the code ABC123XYZ to authenticate.${ending}`, 'Authentication Required');
+            sinon.assert.calledOnce(detected);
+            sinon.assert.calledOnce(warning);
+            clock.tick(1000);
+        });
+    }
+
     test('reports authentication detection even while another notification is throttled', () => {
         const clock = sandbox.useFakeTimers();
         const warning = sandbox.stub(window, 'showWarningMessage').resolves(undefined);
