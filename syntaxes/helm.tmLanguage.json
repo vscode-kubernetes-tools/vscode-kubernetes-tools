@@ -103,18 +103,28 @@
 				},
 				{
 					"name": "support.function.helm",
-					"match": "\\b(tpl|required|toYaml|fromYaml|fromYamlArray|toJson|fromJson|fromJsonArray|toToml|lookup)\\b"
+					"match": "\\b(tpl|required|lookup|toYaml|mustToYaml|toYamlPretty|fromYaml|fromYamlArray|mustToJson|toPrettyRawJson|mustToPrettyRawJson|fromJson|fromJsonArray|toToml|mustToToml|fromToml|mustToDuration|duration(?:Seconds|Milliseconds|Microseconds|Nanoseconds|Minutes|Hours|Days|Weeks|RoundTo|TruncateTo))\\b"
 				}
 			]
 		},
 		"keywords": {
 			"patterns": [
 				{
-					"match": "\\b(define|template|block|include)\\b(?:\\s+(\"(?:[^\"\\\\]|\\\\.)*\"))?",
-					"captures": {
-						"1": {"name": "keyword.control.template.helm"},
-						"2": {"name": "entity.name.function.template.helm", "patterns": [{"include": "#strings"}]}
-					}
+					"begin": "\\b(define|template|block|include)\\b",
+					"beginCaptures": {"1": {"name": "keyword.control.template.helm"}},
+					"end": "(?<=[\"`])|(?=[^\\s\"`])",
+					"patterns": [
+						{
+							"match": "\"(?:[^\"\\\\]|\\\\.)*\"",
+							"name": "entity.name.function.template.helm",
+							"captures": {"0": {"patterns": [{"include": "#strings"}]}}
+						},
+						{
+							"match": "`[^`]*`",
+							"name": "entity.name.function.template.helm",
+							"captures": {"0": {"patterns": [{"include": "#raw-strings"}]}}
+						}
+					]
 				},
 				{
 					"name": "keyword.control.helm",

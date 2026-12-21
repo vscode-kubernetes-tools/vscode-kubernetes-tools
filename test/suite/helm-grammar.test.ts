@@ -161,6 +161,20 @@ after: value`;
             assert.ok(scopeOf(line, 'end').includes('keyword.control.helm'));
         });
 
+        test("template names as raw strings or on the next line", () => {
+            const raw = scopeOf('{{ define `chart.labels` }}', 'chart.labels');
+            assert.ok(raw.includes('entity.name.function.template.helm'));
+            assert.ok(raw.includes('string.quoted.raw.helm'));
+            const text = 'a: {{ include\n  "chart.labels" . }}\nb: value';
+            const scopes = scopesAt(text);
+            assert.ok(scopes[1][text.split('\n')[1].indexOf('chart')].includes('entity.name.function.template.helm'));
+            assertActionsHighlighted(text);
+            assert.ok(scopes[2][0].includes('entity.name.tag.yaml'));
+            const dynamic = '{{ include $name . }}';
+            assert.ok(!scopeOf(dynamic, '$name').includes('entity.name.function.template.helm'), 'a variable is not a literal name');
+            assert.ok(scopeOf(dynamic, '$name').includes('variable.other.userVariable'));
+        });
+
         test("control flow includes break and continue", () => {
             const line = '{{ range .Values.items }}{{ if .skip }}{{ continue }}{{ else }}{{ break }}{{ end }}{{ end }}';
             for (const word of ['range', 'if', 'continue', 'else', 'break', 'end']) {
@@ -179,13 +193,15 @@ after: value`;
         });
 
         test("Go and Helm built-in functions", () => {
-            const line = '{{ printf "%s" (len .Values.list) | tpl . | toYaml | required "x" }}{{ lookup "v1" "Pod" "" "" }}';
+            const line = '{{ printf "%s" (len .Values.list) | tpl . | toYaml | required "x" }}{{ lookup "v1" "Pod" "" "" }}'
+                + '{{ toYamlPretty . | mustToJson | fromToml | durationSeconds }}';
             assert.ok(scopeOf(line, 'printf').includes('support.function.builtin.helm'));
             assert.ok(scopeOf(line, 'len').includes('support.function.builtin.helm'));
-            for (const word of ['tpl', 'toYaml', 'required', 'lookup']) {
+            for (const word of ['tpl', 'toYaml', 'required', 'lookup', 'toYamlPretty', 'mustToJson', 'fromToml', 'durationSeconds']) {
                 assert.ok(scopeOf(line, word).includes('support.function.helm'), word);
             }
             assert.ok(scopeOf('{{ .Values.x | nindent 4 }}', 'nindent').includes('support.function.sprig'), 'Sprig functions keep their scope');
+            assert.ok(scopeOf('{{ .Values.x | toJson }}', 'toJson').includes('support.function.sprig'), 'toJson keeps its Sprig scope');
         });
 
         test("parentheses, constants, bare $ and =", () => {
