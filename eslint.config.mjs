@@ -10,6 +10,29 @@ const shellOptionMessage = "Set process shell options to the literal false value
 
 const commandGuardrails = {
     rules: {
+        "no-command-member-bypass": {
+            meta: {
+                type: "problem",
+                schema: [],
+                messages: {
+                    terminal: "Do not reference Terminal.sendText; launch an executable with shellArgs.",
+                    require: "Do not reference module.require; use static imports that enforce command-execution restrictions.",
+                },
+            },
+            create(context) {
+                return {
+                    MemberExpression(node) {
+                        const name = getPropertyName(node, context.sourceCode.getScope(node));
+                        if (name === "sendText") {
+                            context.report({ node, messageId: "terminal" });
+                        }
+                        if (name === "require" && node.object.type === "Identifier" && node.object.name === "module") {
+                            context.report({ node, messageId: "require" });
+                        }
+                    },
+                };
+            },
+        },
         "no-unverified-shell-option": {
             meta: {
                 type: "problem",
@@ -138,16 +161,6 @@ const commandGuardrails = {
     },
 };
 
-const noTerminalText = {
-    selector: "MemberExpression[computed=false][property.name='sendText']",
-    message: "Do not reference Terminal.sendText; launch an executable with shellArgs.",
-};
-
-const noComputedTerminalText = {
-    selector: "MemberExpression[computed=true][property.value='sendText']",
-    message: "Do not reference Terminal.sendText; launch an executable with shellArgs.",
-};
-
 const noNonliteralRequire = {
     selector: "CallExpression[callee.name='require']:not([arguments.0.type='Literal'])",
     message: "Do not dynamically construct module names; command-execution imports must remain statically enforceable.",
@@ -187,6 +200,18 @@ const noDynamicShellJs = {
     selector: "ImportExpression[source.value='shelljs']",
     message: "Use src/process.ts with an executable and argument array.",
 };
+
+// Keep the ShellJS ban and restrict process primitives even inside approved boundaries.
+const processImports = (allowImportNames) => ["error", {
+    paths: [
+        { name: "shelljs", message: "Use src/process.ts with an executable and argument array." },
+        ...["child_process", "node:child_process"].map((name) => ({
+            name,
+            allowImportNames,
+            message: "Only the reviewed spawn primitives and process types may be imported here.",
+        })),
+    ],
+}];
 
 export default [
     {
@@ -240,6 +265,7 @@ export default [
             ],
             "spaced-comment": "warn",
             "command-guardrails/no-unverified-shell-option": "error",
+            "command-guardrails/no-command-member-bypass": "error",
             "no-restricted-imports": [
                 "error",
                 {
@@ -261,8 +287,6 @@ export default [
             ],
             "no-restricted-syntax": [
                 "error",
-                noTerminalText,
-                noComputedTerminalText,
                 noNonliteralRequire,
                 noNonliteralDynamicImport,
                 noCommonJsChildProcess,
@@ -279,7 +303,7 @@ export default [
             "src/process.ts",
         ],
         rules: {
-            "no-restricted-imports": "off",
+            "no-restricted-imports": processImports(["spawn", "spawnSync", "ChildProcess", "SpawnOptions", "SpawnSyncOptionsWithStringEncoding"]),
         },
     },
     {
@@ -287,7 +311,7 @@ export default [
             "src/api/implementation/legacy-shell.ts",
         ],
         rules: {
-            "no-restricted-imports": "off",
+            "no-restricted-imports": processImports(["spawn", "ChildProcess", "SpawnOptions"]),
         },
     },
     {
@@ -330,6 +354,7 @@ export default [
         },
         rules: {
             "command-guardrails/no-unverified-shell-option": "error",
+            "command-guardrails/no-command-member-bypass": "error",
             "no-restricted-imports": [
                 "error",
                 {
@@ -342,8 +367,6 @@ export default [
             ],
             "no-restricted-syntax": [
                 "error",
-                noTerminalText,
-                noComputedTerminalText,
                 noNonliteralRequire,
                 noNonliteralDynamicImport,
                 noCommonJsChildProcess,

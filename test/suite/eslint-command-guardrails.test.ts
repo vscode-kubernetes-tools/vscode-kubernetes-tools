@@ -123,6 +123,49 @@ suite('ESLint command guardrails', () => {
             assert.ok(messages.some((message) => message.ruleId === 'command-guardrails/no-unverified-shell-option'));
         }
     });
+
+    test('rejects computed terminal methods and module.require references in TypeScript and JavaScript', async () => {
+        const eslint = new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs' });
+        for (const extension of ['ts', 'js']) {
+            for (const source of [
+                'terminal[`sendText`](command);',
+                'const method = "sendText"; terminal[method](command);',
+                'terminal["send" + "Text"](command);',
+                'const send = terminal.sendText; void send;',
+                'module.require("node:child_process").exec(command);',
+                'module["require"]("shelljs");',
+                'module[`require`](name);',
+                'const method = "require"; module[method](name);',
+                'const load = module.require; load("child_process");',
+            ]) {
+                const [result] = await eslint.lintText(source, { filePath: path.join(workspaceRoot, `src/shell.${extension}`) });
+                assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/no-command-member-bypass'), `${source}: ${JSON.stringify(result.messages)}`);
+            }
+            const [safe] = await eslint.lintText('terminal.show(); module.exports = {};', { filePath: path.join(workspaceRoot, `src/shell.${extension}`) });
+            assert.strictEqual(safe.errorCount, 0, JSON.stringify(safe.messages));
+        }
+    });
+
+    test('restricts imports inside both approved process boundaries', async () => {
+        const eslint = new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs' });
+        for (const file of ['src/process.ts', 'src/api/implementation/legacy-shell.ts']) {
+            for (const source of [
+                'import { exec } from "child_process";',
+                'import { execSync as run } from "node:child_process";',
+                'import cp from "child_process";',
+                'import * as cp from "node:child_process";',
+                'import shelljs from "shelljs";',
+                'export { exec } from "child_process";',
+            ]) {
+                const [result] = await eslint.lintText(source, { filePath: path.join(workspaceRoot, file) });
+                assert.ok(result.messages.some((message) => message.ruleId === 'no-restricted-imports'), `${file}: ${source}: ${JSON.stringify(result.messages)}`);
+            }
+            const [safe] = await eslint.lintText('import { spawn } from "node:child_process"; import type { ChildProcess, SpawnOptions } from "child_process";', { filePath: path.join(workspaceRoot, file) });
+            assert.strictEqual(safe.errorCount, 0, JSON.stringify(safe.messages));
+        }
+        const [normal] = await eslint.lintText('import { spawn } from "child_process";', { filePath: path.join(workspaceRoot, 'src/shell.ts') });
+        assert.ok(normal.messages.some((message) => message.ruleId === 'no-restricted-imports'));
+    });
 });
 
 async function lintAll(): Promise<{
