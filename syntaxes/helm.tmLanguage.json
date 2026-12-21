@@ -76,6 +76,7 @@
 			"patterns": [
 				{"include": "#keywords"},
 				{"include": "#variables"},
+				{"include": "#chars"},
 				{"include": "#strings"},
 				{"include": "#raw-strings"},
 				{"include": "#operators"},
@@ -91,6 +92,10 @@
 				"match": "\\b(if|else|range|define|template|include|end|block|with)\\b"
 			}
 			]
+		},
+		"chars": {
+			"name": "string.quoted.rune.helm",
+			"match": "'(?:[^'\\\\\\n]|\\\\(?:[abfnrtv\\\\'\"]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3}))'"
 		},
 		"raw-strings": {
 			"name": "string.quoted.raw.helm",

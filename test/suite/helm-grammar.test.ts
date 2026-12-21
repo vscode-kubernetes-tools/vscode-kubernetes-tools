@@ -120,6 +120,20 @@ image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.App
         assert.ok(scopes[0][text.length - 1].includes(ACTION));
     });
 
+    test("character literals cannot open a string, including escapes", () => {
+        const text = `name: "{{ printf "%c" '\`' }}"
+next: value
+quote: {{ printf "%c%c%c" '"' '\\'' '\\x60' }}
+after: value`;
+        assertActionsHighlighted(text);
+        const scopes = scopesAt(text);
+        const backtick = text.split('\n')[0].indexOf("'`'");
+        assert.ok(scopes[0][backtick + 1].includes('string.quoted.rune.helm'), 'the backtick is part of the character literal');
+        assert.ok(scopes[1][0].includes('entity.name.tag.yaml'), 'the key after the action keeps its scope');
+        assert.ok(!scopes[1][0].includes(ACTION), 'the action closed on the line before');
+        assert.ok(scopes[3][0].includes('entity.name.tag.yaml'), 'escaped character literals close too');
+    });
+
     test("keys and plain values around actions stay YAML", () => {
         const scopes = scopesAt(`plain: repo/{{ .Values.name }}\nafter: value`);
         assert.ok(scopes[0][0].includes('entity.name.tag.yaml'));
