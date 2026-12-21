@@ -3,6 +3,7 @@ import tsParser from "@typescript-eslint/parser";
 import tsPlugin from "@typescript-eslint/eslint-plugin";
 import { getPropertyName, getStaticValue } from "@eslint-community/eslint-utils";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const configRoot = fileURLToPath(new URL(".", import.meta.url));
 const shellOptionMessage = "Set process shell options to the literal false value or omit them; pass executable arguments separately.";
@@ -28,6 +29,12 @@ const commandGuardrails = {
                     return getStaticValue(node.key, scope(node))?.value;
                 };
                 const isShellProperty = (node) => staticPropertyName(node) === "shell";
+                const isShellServiceType = (type) => {
+                    const symbol = type.aliasSymbol || type.getSymbol();
+                    return symbol?.getName() === "Shell" && symbol.declarations?.some((declaration) =>
+                        declaration.getSourceFile().fileName.replaceAll("\\", "/").endsWith("/src/shell.ts")
+                    );
+                };
                 const isVerifiedShellService = (node) => {
                     if (!checker || node.type !== "Identifier") {
                         return false;
@@ -41,10 +48,7 @@ const commandGuardrails = {
                         return false;
                     }
                     const type = checker.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(node));
-                    const symbol = type.aliasSymbol || type.getSymbol();
-                    return symbol?.getName() === "Shell" && symbol.declarations?.some((declaration) =>
-                        declaration.getSourceFile().fileName.replaceAll("\\", "/").endsWith("/src/shell.ts")
-                    );
+                    return isShellServiceType(type);
                 };
                 const checkProperty = (node) => {
                     if (!isShellProperty(node) || !node.value) {
@@ -54,9 +58,7 @@ const commandGuardrails = {
                     if (staticValue?.value === false || isVerifiedShellService(node.value)) {
                         return;
                     }
-                    if (node.type !== "PropertyDefinition" || staticValue?.value === true) {
-                        context.report({ node, messageId: "unsafe" });
-                    }
+                    context.report({ node, messageId: "unsafe" });
                 };
                 const checkAssignmentTarget = (node, allowSafeValue) => {
                     if (["TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression", "TSTypeAssertion"].includes(node.type)) {
@@ -114,8 +116,19 @@ const commandGuardrails = {
                     },
                     PropertyDefinition: checkProperty,
                     TSParameterProperty(node) {
-                        if (node.parameter.type === "AssignmentPattern" && node.parameter.left.type === "Identifier" &&
-                            node.parameter.left.name === "shell" && getStaticValue(node.parameter.right, scope(node))?.value === true) {
+                        const parameter = node.parameter;
+                        const name = parameter.type === "AssignmentPattern" ? parameter.left : parameter;
+                        if (name.type !== "Identifier" || name.name !== "shell") {
+                            return;
+                        }
+                        const type = checker?.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(name));
+                        // A safe default alone is insufficient: callers can override it.
+                        const falseOnly = type && (type.flags & ts.TypeFlags.BooleanLiteral) && type.intrinsicName === "false";
+                        const service = type && isShellServiceType(type);
+                        const defaultSafe = parameter.type !== "AssignmentPattern" ||
+                            (falseOnly && getStaticValue(parameter.right, scope(node))?.value === false) ||
+                            (service && isVerifiedShellService(parameter.right));
+                        if (!(falseOnly || service) || !defaultSafe) {
                             context.report({ node, messageId: "unsafe" });
                         }
                     },

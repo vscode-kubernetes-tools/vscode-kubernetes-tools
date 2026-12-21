@@ -137,6 +137,9 @@ function execOpts(): any {
 // Known URLs: microsoft.com/devicelogin, login.microsoft.com/device, login.microsoftonline.com/.../oauth2/deviceauth
 // Requires https:// prefix to avoid matching substrings in unrelated URLs
 const AUTH_PROMPT_PATTERN = /https:\/\/(?:[a-z0-9-]+\.)?microsoft(?:online)?\.com\/(?:device|devicelogin|common\/oauth2\/deviceauth)/i;
+// OIDC credential plugins may use localhost or a provider-specific login URL.
+// Require browser instructions rather than treating arbitrary stderr URLs as authentication.
+const BROWSER_AUTH_PROMPT_PATTERN = /\b(?:open|visit|navigate\s+to)\b[^\r\n]{0,512}\bbrowser\b[^\r\n]{0,128}https?:\/\/[^\s]+/i;
 
 let authNotificationShown = false;
 
@@ -156,7 +159,8 @@ export function monitorForAuthPrompt(proc: ChildProcess, onAuthPrompt?: () => vo
             authPromptLinePending = !completeLine;
             return;
         }
-        const matchIndex = text.search(AUTH_PROMPT_PATTERN);
+        const microsoftIndex = text.search(AUTH_PROMPT_PATTERN);
+        const matchIndex = microsoftIndex >= 0 ? microsoftIndex : text.search(BROWSER_AUTH_PROMPT_PATTERN);
         if (matchIndex < 0 || authPromptDetected) {
             return;
         }

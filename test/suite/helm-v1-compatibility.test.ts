@@ -12,8 +12,36 @@ import { invokeHelmV1Command } from '../../src/api/implementation/helm/v1';
 import { executeLegacyShellCommand } from '../../src/api/implementation/legacy-shell';
 import * as helmExec from '../../src/helm.exec';
 import * as vscode from 'vscode';
+import * as helmExecutable from '../../src/components/helm/executable';
+import * as config from '../../src/components/config/config';
 
 suite('Helm v1 compatibility', () => {
+    for (const rejectedNotification of [false, true]) {
+        test(`returns the failure sentinel after WSL discovery fails with a ${rejectedNotification ? 'rejected' : 'pending'} notification`, async () => {
+            const sandbox = sinon.createSandbox();
+            sandbox.stub(config, 'getUseWsl').returns(true);
+            sandbox.stub(config, 'getToolPath').returns('/usr/bin/helm');
+            sandbox.stub(helmExecutable, 'resolveHelmExecutableForExecution').rejects(new Error('WSL resolution failed'));
+            const showError = sandbox.stub(vscode.window, 'showErrorMessage');
+            if (rejectedNotification) {
+                showError.rejects(new Error('notification failed'));
+            } else {
+                showError.returns(new Promise<vscode.MessageItem | undefined>(() => {}));
+            }
+            try {
+                const result = await Promise.race([
+                    invokeHelmV1Command('version'),
+                    new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+                ]);
+                assert.deepStrictEqual(result, { code: -1, stdout: '', stderr: '' });
+                sinon.assert.calledOnce(showError);
+                assert.deepStrictEqual(showError.firstCall.args, ['Error: WSL resolution failed']);
+            } finally {
+                sandbox.restore();
+            }
+        });
+    }
+
     test('preserves the public command-string contract', async () => {
         const api = apiVersion('v1');
         assert.strictEqual(api.available, true);

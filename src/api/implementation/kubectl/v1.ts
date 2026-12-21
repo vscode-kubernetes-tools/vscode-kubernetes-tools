@@ -19,7 +19,7 @@ class KubectlV1Impl implements KubectlV1 {
     async invokeCommand(command: string): Promise<KubectlV1.ShellResult | undefined> {
         const resolved = await this.kubectl.resolveLegacyCommand();
         if (!resolved) {
-            return undefined;
+            return { code: -1, stdout: '', stderr: '' };
         }
         try {
             return await executeLegacyShellCommand(resolved.prefix, command, {

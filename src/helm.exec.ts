@@ -976,7 +976,9 @@ async function resolveHelmForArgs(mode: EnsureMode): Promise<HelmExecutable | un
         executable = await resolveHelmExecutableForExecution(configuredExecutable, sh, getUseWsl(), undefined, workspaceRoots);
     } catch (err) {
         if (mode === EnsureMode.Alert) {
-            await vscode.window.showErrorMessage(String(err));
+            void Promise.resolve(vscode.window.showErrorMessage(String(err))).catch((notificationError) => {
+                console.error(`Unable to show Helm resolution failure: ${String(notificationError)}`);
+            });
         }
         return undefined;
     }

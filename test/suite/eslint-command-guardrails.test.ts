@@ -6,6 +6,16 @@ import { ESLint } from 'eslint';
 const workspaceRoot = path.resolve(__dirname, '../../..');
 
 const unsafeTypeScript = [
+    'class Options { shell = "/bin/sh"; } void Options;',
+    'declare function enabled(): boolean; class Options { shell = enabled(); } void Options;',
+    'class Options { constructor(public shell: string = "/bin/sh") {} } void Options;',
+    'class Options { constructor(public shell: boolean) {} } new Options(true);',
+    'class Options { constructor(public shell: boolean = false) {} } new Options(true);',
+    'class Options { constructor(public shell = false) {} } new Options(true);',
+    'class Options { constructor(public shell: unknown) {} } new Options(true);',
+    'class Options { constructor(public shell: boolean | string = false) {} } new Options("/bin/sh");',
+    'interface Shell { value: boolean; } class Options { constructor(public shell: Shell) {} } void Options;',
+    'import type { Shell } from "./shell"; class Options { constructor(public shell: Shell = true as unknown as Shell) {} } void Options;',
     'class Options { shell: boolean; constructor() { this.shell = true; } } void Options;',
     'class Options { shell: boolean; constructor(enabled: boolean) { this["shell"] = enabled; } } void Options;',
     'class Options { shell: string; constructor() { this.shell = "/bin/sh"; } } void Options;',
@@ -54,9 +64,16 @@ const safeTypeScript = [
     'class Context { shell: Shell; constructor(shell: Shell) { this.shell = shell; } }',
     'void DisabledOptions;',
     'void Context;',
+    'class ServiceContext { constructor(private readonly shell: Shell) {} }',
+    'class FalseOptions { constructor(public shell: false = false) {} }',
+    'class RequiredFalseOptions { constructor(public shell: false) {} }',
+    'class DisabledField { shell = false; }',
+    'void ServiceContext; void FalseOptions; void RequiredFalseOptions; void DisabledField;',
 ].join('\n');
 
 const unsafeJavaScript = [
+    'class Options { shell = "/bin/sh"; } void Options;',
+    'class Options { shell = Boolean(process.env.ENABLE_SHELL); } void Options;',
     'class Options { constructor() { this.shell = true; } } void Options;',
     'class Options { constructor(enabled) { this["shell"] = enabled; } } void Options;',
     'class Options { constructor() { this.shell = "/bin/sh"; } } void Options;',

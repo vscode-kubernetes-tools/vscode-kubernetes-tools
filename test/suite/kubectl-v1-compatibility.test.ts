@@ -7,6 +7,9 @@ import { impl } from '../../src/api/implementation/kubectl/v1';
 import { KubectlV1 } from '../../src/api/contract/kubectl/v1';
 import type { Kubectl } from '../../src/kubectl';
 import type { PortForwardStatusBarManager } from '../../src/components/kubectl/port-forward-ui';
+import { monitorForAuthPrompt } from '../../src/shell';
+import type { ChildProcess } from '../../src/process';
+import { kubeChannel } from '../../src/kubeChannel';
 
 suite('Kubectl v1 compatibility', () => {
     let sandbox: sinon.SinonSandbox;
@@ -17,6 +20,11 @@ suite('Kubectl v1 compatibility', () => {
     });
 
     teardown(() => sandbox.restore());
+
+    test('preserves the missing-binary failure sentinel', async () => {
+        const api = impl({ resolveLegacyCommand: sinon.stub().resolves(undefined) } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        assert.deepStrictEqual(await api.invokeCommand('version'), { code: -1, stdout: '', stderr: '' });
+    });
 
     test('preserves the public command-string contract through the isolated adapter', async () => {
         const command = `-p 1+1 | ${JSON.stringify(process.execPath)} -e "process.stdin.pipe(process.stdout)"`;
@@ -192,11 +200,38 @@ suite('Kubectl v1 compatibility', () => {
         assert.strictEqual(await result, undefined);
         sinon.assert.calledOnce(child.kill);
     });
+
+    for (const url of ['http://localhost:8000', 'https://login.example.com/authorize']) {
+        test(`allows bounded authentication grace for ${url}`, async () => {
+            const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+            sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+            sandbox.stub(kubeChannel, 'showOutput');
+            const child = childProcess();
+            child.kill.callsFake(() => { child.emit('close', null); return true; });
+            const spawnCommandArgs = sinon.stub().callsFake(async (_args, onAuthPrompt?: () => void) => {
+                monitorForAuthPrompt(child as unknown as ChildProcess, onAuthPrompt);
+                return { resultKind: 'exec-child-process-started', childProcess: child };
+            });
+            const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+            const result = api.portForward('api-0', 'default', 9000, 80);
+            await clock.tickAsync(10000);
+            child.stderr.write('Please visit the following URL in your browser: ');
+            child.stderr.write(`${url}\n`);
+            await clock.tickAsync(5001);
+            sinon.assert.notCalled(child.kill);
+            // Repeated prompts must not reset the bounded authentication deadline.
+            child.stderr.write(`Please visit the following URL in your browser: ${url}\n`);
+            await clock.tickAsync(15 * 60 * 1000 - 5001);
+            assert.strictEqual(await result, undefined);
+            sinon.assert.calledOnce(child.kill);
+        });
+    }
 });
 
 function childProcess() {
     return Object.assign(new EventEmitter(), {
         stdout: new PassThrough(),
+        stderr: new PassThrough(),
         kill: sinon.stub().returns(true),
         exitCode: null,
         signalCode: null,

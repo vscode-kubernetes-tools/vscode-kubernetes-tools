@@ -400,6 +400,17 @@ suite('Pod and debug command security', () => {
         clock.tick(1000);
     });
 
+    test('does not treat ordinary URLs or non-web browser instructions as authentication', () => {
+        const detected = sandbox.stub();
+        const child = fakeChild();
+        shellModule.monitorForAuthPrompt(child as unknown as ChildProcess, detected);
+        child.stderr.write('Unable to connect to https://api.example.com: connection refused\n');
+        child.stderr.write('Please visit the following URL in your browser: file:///tmp/login\n');
+        child.stderr.write('Please visit the following URL in your browser: javascript:alert(1)\n');
+        sinon.assert.notCalled(detected);
+        sinon.assert.notCalled(kubeChannel.showOutput as sinon.SinonStub);
+    });
+
     test('rejects native Windows command scripts without a shell fallback', async () => {
         sandbox.stub(config, 'getUseWsl').returns(false);
         const shell = { isWindows: () => true, isUnix: () => false } as Shell;
