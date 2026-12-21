@@ -188,14 +188,14 @@ suite('Pod and debug command security', () => {
         const invoke = sandbox.stub().resolves(success('/app\n'));
         const kubectl = fakeKubectl(invoke);
         const node = new NodejsDebugProvider();
-        node.shell = 'sh';
+        node.containerShell = 'sh';
         await node.setNodeInspectMode(kubectl, 'p&marker', 'ns', 'c');
         assert.deepStrictEqual(invoke.firstCall.args[0], containerExecArgs('p&marker', 'ns', 'c', ['sh', '-c', 'kill -s USR1 1']));
         sandbox.stub(config, 'getNodejsAutoDetectRemoteRoot').returns(true);
         sandbox.stub(config, 'getPythonAutoDetectRemoteRoot').returns(true);
         assert.strictEqual(await node.tryGetRemoteRoot(kubectl, 'p', 'ns', 'c'), '/app');
         const python = new PythonDebugProvider();
-        python.shell = 'sh';
+        python.containerShell = 'sh';
         assert.strictEqual(await python.tryGetRemoteRoot(kubectl, 'p', 'ns', 'c'), '/app');
         assert.deepStrictEqual(invoke.lastCall.args[0], containerExecArgs('p', 'ns', 'c', ['sh', '-c', 'readlink /proc/1/cwd']));
     });

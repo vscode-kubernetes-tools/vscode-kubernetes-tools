@@ -16,7 +16,7 @@ const debugpyExtensionId = 'ms-python.debugpy';
 
 export class PythonDebugProvider implements IDebugProvider {
     remoteRoot: string | undefined;
-    shell: string = "";
+    containerShell: string = "";
 
     public getDebuggerType(): string {
         return debuggerType;
@@ -65,7 +65,7 @@ export class PythonDebugProvider implements IDebugProvider {
     }
 
     public async resolvePortsFromContainer(kubectl: Kubectl, pod: string, podNamespace: string, container: string): Promise<PortInfo | undefined> {
-        this.shell = await suggestedShellForContainer(kubectl, pod, podNamespace, container);
+        this.containerShell = await suggestedShellForContainer(kubectl, pod, podNamespace, container);
         this.remoteRoot = await this.tryGetRemoteRoot(kubectl, pod, podNamespace, container);
         const rawDebugPortInfo = config.getPythonDebugPort() || 5678;
         return {
@@ -76,7 +76,7 @@ export class PythonDebugProvider implements IDebugProvider {
     async tryGetRemoteRoot(kubectl: Kubectl, podName: string, podNamespace: string | undefined, containerName: string | undefined): Promise<string | undefined> {
         if (config.getPythonAutoDetectRemoteRoot()) {
             kubeChannel.showOutput("Trying to detect remote root.");
-            const execCmd = containerExecArgs(podName, podNamespace, containerName, [this.shell, '-c', 'readlink /proc/1/cwd']);
+            const execCmd = containerExecArgs(podName, podNamespace, containerName, [this.containerShell, '-c', 'readlink /proc/1/cwd']);
             const execResult = await kubectl.invokeCommandArgs(execCmd);
             if (ExecResult.succeeded(execResult)) {
                 const remoteRoot = execResult.stdout.replace(/(\r\n|\n|\r)/gm, '');

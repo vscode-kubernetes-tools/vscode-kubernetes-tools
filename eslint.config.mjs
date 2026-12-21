@@ -58,13 +58,13 @@ const commandGuardrails = {
                         context.report({ node, messageId: "unsafe" });
                     }
                 };
-                const checkAssignmentTarget = (node, allowFalse) => {
+                const checkAssignmentTarget = (node, allowSafeValue) => {
                     if (["TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression", "TSTypeAssertion"].includes(node.type)) {
-                        checkAssignmentTarget(node.expression, allowFalse);
+                        checkAssignmentTarget(node.expression, allowSafeValue);
                         return;
                     }
                     if (node.type === "MemberExpression") {
-                        if (node.object.type !== "ThisExpression" && getPropertyName(node, scope(node)) === "shell" && !allowFalse) {
+                        if (getPropertyName(node, scope(node)) === "shell" && !allowSafeValue) {
                             context.report({ node, messageId: "unsafe" });
                         }
                         return;
@@ -89,8 +89,9 @@ const commandGuardrails = {
                 };
                 return {
                     AssignmentExpression(node) {
-                        const allowFalse = node.operator === "=" && getStaticValue(node.right, scope(node))?.value === false;
-                        checkAssignmentTarget(node.left, allowFalse);
+                        const allowSafeValue = node.operator === "=" &&
+                            (getStaticValue(node.right, scope(node))?.value === false || isVerifiedShellService(node.right));
+                        checkAssignmentTarget(node.left, allowSafeValue);
                     },
                     AccessorProperty: checkProperty,
                     ForInStatement(node) {

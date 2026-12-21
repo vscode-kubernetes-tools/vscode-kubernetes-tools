@@ -6,6 +6,12 @@ import { ESLint } from 'eslint';
 const workspaceRoot = path.resolve(__dirname, '../../..');
 
 const unsafeTypeScript = [
+    'class Options { shell: boolean; constructor() { this.shell = true; } } void Options;',
+    'class Options { shell: boolean; constructor(enabled: boolean) { this["shell"] = enabled; } } void Options;',
+    'class Options { shell: string; constructor() { this.shell = "/bin/sh"; } } void Options;',
+    'class Options { shell: boolean; constructor() { [this.shell] = [true]; } } void Options;',
+    'class Options { shell: boolean; constructor() { this.shell ||= false; } } void Options;',
+    'import type { Shell } from "./shell"; class Options { shell: Shell; constructor() { const forged = true as unknown as Shell; this.shell = forged; } } void Options;',
     'const shell = true; const options = { shell }; void options;',
     'const shell = true; const options = { ["shell"]: shell }; void options;',
     'const options = { [`shell`]: true }; void options;',
@@ -44,9 +50,17 @@ const safeTypeScript = [
     'void createContexts;',
     'void disabled;',
     'void ignored;',
+    'class DisabledOptions { shell: boolean; constructor() { this.shell = false; } }',
+    'class Context { shell: Shell; constructor(shell: Shell) { this.shell = shell; } }',
+    'void DisabledOptions;',
+    'void Context;',
 ].join('\n');
 
 const unsafeJavaScript = [
+    'class Options { constructor() { this.shell = true; } } void Options;',
+    'class Options { constructor(enabled) { this["shell"] = enabled; } } void Options;',
+    'class Options { constructor() { this.shell = "/bin/sh"; } } void Options;',
+    'class Options { constructor() { [this.shell] = [true]; } } void Options;',
     'const shell = true; const options = { shell }; void options;',
     'const options = { [`shell`]: true }; void options;',
     'const key = "shell"; const options = { [key]: true }; void options;',
