@@ -125,7 +125,7 @@ suite('ESLint command guardrails', () => {
     });
 
     test('rejects computed terminal methods and module.require references in TypeScript and JavaScript', async () => {
-        const eslint = new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs' });
+        const eslint = lintTextEngine();
         for (const extension of ['ts', 'js']) {
             for (const source of [
                 'terminal[`sendText`](command);',
@@ -147,7 +147,7 @@ suite('ESLint command guardrails', () => {
     });
 
     test('restricts imports inside both approved process boundaries', async () => {
-        const eslint = new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs' });
+        const eslint = lintTextEngine();
         for (const file of ['src/process.ts', 'src/api/implementation/legacy-shell.ts']) {
             for (const source of [
                 'import { exec } from "child_process";',
@@ -167,6 +167,22 @@ suite('ESLint command guardrails', () => {
         assert.ok(normal.messages.some((message) => message.ruleId === 'no-restricted-imports'));
     });
 });
+
+function lintTextEngine(): ESLint {
+    return new ESLint({
+        cwd: workspaceRoot,
+        overrideConfigFile: 'eslint.config.mjs',
+        overrideConfig: {
+            languageOptions: {
+                parserOptions: {
+                    // These probes replace file contents repeatedly. CI single-run
+                    // inference uses immutable programs built from the on-disk files.
+                    disallowAutomaticSingleRunInference: true,
+                },
+            },
+        },
+    });
+}
 
 async function lintAll(): Promise<{
     unsafeTypeScriptResults: ESLint.LintResult['messages'][];
