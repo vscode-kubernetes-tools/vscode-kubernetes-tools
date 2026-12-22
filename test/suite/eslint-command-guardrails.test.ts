@@ -132,7 +132,9 @@ suite('ESLint command guardrails', () => {
         }
     });
 
-    test('rejects computed terminal methods and module.require references in TypeScript and JavaScript', async () => {
+    test('rejects computed terminal methods and module.require references in TypeScript and JavaScript', async function () {
+        // The first lintText probe builds a typed watch program on CI runners.
+        this.timeout(30000);
         const eslint = lintTextEngine();
         for (const extension of ['ts', 'js']) {
             for (const source of [
