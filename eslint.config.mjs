@@ -84,8 +84,20 @@ const commandGuardrails = {
                         }
                         check(node, node.source.value, node.importKind === "type" || (node.specifiers.length > 0 && node.specifiers.every((specifier) => specifier.importKind === "type")));
                     },
-                    ExportNamedDeclaration(node) { check(node, node.source?.value); },
-                    ExportAllDeclaration(node) { check(node, node.source.value); },
+                    ExportNamedDeclaration(node) {
+                        if (["process", "node:process"].includes(node.source?.value) && node.specifiers.some((specifier) =>
+                            ["getBuiltinModule", "default"].includes(specifier.local.name || specifier.local.value)
+                        )) {
+                            context.report({ node, messageId: "loader" });
+                        }
+                        check(node, node.source?.value);
+                    },
+                    ExportAllDeclaration(node) {
+                        if (["process", "node:process"].includes(node.source.value)) {
+                            context.report({ node, messageId: "loader" });
+                        }
+                        check(node, node.source.value);
+                    },
                     ImportExpression(node) { check(node, node.source.value); },
                     TSImportEqualsDeclaration(node) { check(node, node.moduleReference.expression?.value, node.importKind === "type"); },
                     CallExpression(node) {

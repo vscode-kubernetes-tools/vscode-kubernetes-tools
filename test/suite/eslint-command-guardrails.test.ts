@@ -196,6 +196,12 @@ suite('ESLint command guardrails', () => {
             for (const source of [
                 'import { createRequire } from "node:module";',
                 'import { getBuiltinModule as load } from "node:process";',
+                'export { getBuiltinModule as load } from "node:process";',
+                'export { getBuiltinModule } from "process";',
+                'export * from "node:process";',
+                'export * from "process";',
+                'export * as runtime from "node:process";',
+                'export { default as runtime } from "process";',
                 'import * as modules from "module";',
                 'const modules = require("node:module");',
                 'import("node:module");',
@@ -218,6 +224,8 @@ suite('ESLint command guardrails', () => {
         assert.strictEqual(types.errorCount, 0, JSON.stringify(types.messages));
         const [runtime] = await eslint.lintText('import { executeLegacyShellCommand } from "./api/implementation/legacy-shell";', { filePath: path.join(workspaceRoot, 'src/helm.exec.ts') });
         assert.ok(runtime.messages.some((message) => message.ruleId === 'command-guardrails/restricted-command-modules'));
+        const [safeExport] = await eslint.lintText('export { platform, cwd } from "node:process";', { filePath: path.join(workspaceRoot, 'src/shell.ts') });
+        assert.strictEqual(safeExport.errorCount, 0, JSON.stringify(safeExport.messages));
     });
 });
 
