@@ -36,7 +36,8 @@ import { KubernetesClusterSchemaHolder } from '../../../../src/yaml-support/sche
 import { setAssetContext } from '../../../../src/assets';
 import { FileBacked } from '../../../../src/utils/filebacked';
 import * as explainer from '../../../../src/explainer';
-import { explainSwagger } from '../../../../src/extension';
+import { explainSwagger, openResourceDocument } from '../../../../src/extension';
+import { kubefsUri, KubernetesResourceVirtualFileSystemProvider } from '../../../../src/kuberesources.virtualfs';
 import * as helm from '../../../../src/helm.exec';
 import { apiVersion as helmApi } from '../../../../src/api/implementation/helm/versions';
 import { apiVersion as kubectlApi } from '../../../../src/api/implementation/kubectl/versions';
@@ -161,6 +162,33 @@ suite('On-demand cluster connection: explicit use detection', () => {
             sinon.assert.calledOnce(unlock);
         } finally {
             client.dispose();
+        }
+    });
+
+    test('only successful Load and Describe commands unlock access, not restored documents', async () => {
+        sinon.stub(clusterAccess, 'isAllowed').returns(false);
+        const unlock = sinon.stub(clusterAccess, 'noteExplicitUse');
+        sinon.stub(config, 'getOutputFormat').returns('yaml');
+        sinon.stub(vscode.window, 'showTextDocument').resolves({} as vscode.TextEditor);
+        sinon.stub(vscode.window, 'showErrorMessage').resolves();
+        const invoke = sinon.stub().resolves({ resultKind: 'exec-succeeded', stdout: 'kind: Pod\n' });
+        const provider = new KubernetesResourceVirtualFileSystemProvider(
+            { invokeCommandArgsWithFeedback: invoke } as unknown as Kubectl, {} as Host);
+        const scheme = 'k8s-test-foreground';
+        const registration = vscode.workspace.registerFileSystemProvider(scheme, provider);
+        try {
+            await vscode.workspace.openTextDocument(kubefsUri(null, 'pods/restored', 'yaml').with({ scheme }));
+            sinon.assert.notCalled(unlock);
+            for (const uri of [kubefsUri(null, 'pods/example', 'yaml'), kubefsUri(null, 'pods/example', '', 'describe')]) {
+                await clusterAccess.runCommand(() => openResourceDocument(uri.with({ scheme })));
+                sinon.assert.calledOnce(unlock);
+                unlock.resetHistory();
+            }
+            invoke.rejects(new Error('offline'));
+            await clusterAccess.runCommand(() => openResourceDocument(kubefsUri(null, 'pods/missing', 'yaml').with({ scheme })));
+            sinon.assert.notCalled(unlock);
+        } finally {
+            registration.dispose();
         }
     });
 

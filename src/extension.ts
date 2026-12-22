@@ -877,27 +877,27 @@ function getTextForActiveWindow(callback: (data: string | null, file: vscode.Uri
 
 async function loadKubernetes(explorerNode?: ClusterExplorerResourceNode) {
     if (explorerNode) {
-        loadKubernetesCore(explorerNode.namespace, explorerNode.kindName);
+        await openResourceDocument(kubefsUri(explorerNode.namespace, explorerNode.kindName, config.getOutputFormat()));
     } else {
         const value = await promptKindName(kuberesources.commonKinds, "load", { nameOptional: true });
         const target = value ? normaliseResourceReadTarget(value, true) : undefined;
         if (target) {
-            loadKubernetesCore(null, target);
+            await openResourceDocument(kubefsUri(null, target, config.getOutputFormat()));
         } else if (value) {
             vscode.window.showErrorMessage('Invalid Kubernetes resource target.');
         }
     }
 }
 
-function loadKubernetesCore(namespace: string | null, value: string) {
-    const outputFormat = config.getOutputFormat();
-    const uri = kubefsUri(namespace, value, outputFormat);
-    vscode.workspace.openTextDocument(uri).then((doc) => {
-        if (doc) {
-            vscode.window.showTextDocument(doc);
-        }
-    },
-    (err) => vscode.window.showErrorMessage(`Error loading document: ${err}`));
+export async function openResourceDocument(uri: vscode.Uri): Promise<void> {
+    try {
+        const doc = await vscode.workspace.openTextDocument(uri);
+        // VS Code dispatches the filesystem read outside the command context.
+        clusterAccess.requestSucceeded(uri.authority === KUBECTL_DESCRIBE_AUTHORITY ? 'describe' : 'get');
+        await vscode.window.showTextDocument(doc);
+    } catch (err) {
+        vscode.window.showErrorMessage(`Error loading document: ${err}`);
+    }
 }
 
 async function exposeKubernetes() {
@@ -1462,13 +1462,7 @@ async function describeKubernetes(explorerNode?: ClusterExplorerResourceNode) {
         vscode.window.showErrorMessage('Invalid Kubernetes resource target.');
         return;
     }
-    const uri = kubefsUri(ns, target, '', 'describe');
-    vscode.workspace.openTextDocument(uri).then((doc) => {
-        if (doc) {
-            vscode.window.showTextDocument(doc);
-        }
-    },
-    (err) => vscode.window.showErrorMessage(`Error loading document: ${err}`));
+    await openResourceDocument(kubefsUri(ns, target, '', 'describe'));
 }
 
 async function refreshDescribeKubernetes(resourceDocProvider: KubernetesResourceVirtualFileSystemProvider) {
