@@ -45,9 +45,7 @@ class KubectlV1Impl implements KubectlV1 {
         }
         const nsarg = podNamespace ? ['--namespace', podNamespace] : [];
         const cmd = ['port-forward', podName, `${localPort}:${remotePort}`, ...nsarg];
-        let reportAuthPrompt: (() => void) | undefined;
-        const authPrompt = new Promise<void>((resolve) => { reportAuthPrompt = resolve; });
-        const result = await this.kubectl.spawnCommandArgs(cmd, () => reportAuthPrompt?.());
+        const result = await this.kubectl.spawnCommandArgs(cmd);
         if (result.resultKind !== 'exec-child-process-started') {
             void this.kubectl.reportFailure(result, { whatFailed: 'Failed to start port forwarding' }).catch((reportingError) => {
                 console.error(`Unable to report kubectl v1 port-forward failure: ${String(reportingError)}`);
@@ -56,16 +54,26 @@ class KubectlV1Impl implements KubectlV1 {
         }
         const pfProcess = result.childProcess;
 
-        const forwarding = await waitForOutput(pfProcess, /Forwarding\s+from\s+(?:127\.0\.0\.1|\[::1\]):/, authPrompt);
+        const boundPort = await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Starting port forwarding to ${podName}:${remotePort}. Complete cluster sign-in if prompted.`,
+            cancellable: true,
+        }, async (_progress, cancellation) => {
+            const port = await waitForForwarding(pfProcess, localPort, remotePort, cancellation);
+            if (port === undefined) {
+                await terminateChild(pfProcess);
+            }
+            return port;
+        });
 
-        if (forwarding === WaitForOutputResult.Success) {
+        if (boundPort !== undefined) {
             const onTerminate: (() => (void | boolean))[] = [ () => pfProcess.kill() ];
             const terminator = { dispose: () => { for (const action of onTerminate) { action(); } } };
             if (options && options.showInUI && options.showInUI.location === 'status-bar') {
                 const session = {
                     podName,
                     podNamespace,
-                    localPort,
+                    localPort: boundPort,
                     remotePort,
                     terminator: terminator,
                     description: options.showInUI.description,
@@ -78,7 +86,6 @@ class KubectlV1Impl implements KubectlV1 {
             return vscode.Disposable.from(terminator);
         }
 
-        await terminateChild(pfProcess);
         return undefined;
     }
 }
@@ -91,58 +98,51 @@ function isValidRemotePort(port: number): boolean {
     return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-enum WaitForOutputResult {
-    Success = 1,
-    ProcessExited = 2
-}
+// Credential plugins may silently open a browser. Give every startup time for
+// interactive sign-in, with cancellation and a fixed deadline independent of output.
+const STARTUP_TIMEOUT_MS = 15 * 60 * 1000;
 
-const STARTUP_TIMEOUT_MS = 15000;
-const AUTHENTICATION_TIMEOUT_MS = 15 * 60 * 1000;
-
-function waitForOutput(process: ChildProcess, pattern: RegExp, authPrompt: Promise<void>): Promise<WaitForOutputResult> {
-    if (process.exitCode !== null || process.signalCode !== null) {
-        return Promise.resolve(WaitForOutputResult.ProcessExited);
+function waitForForwarding(process: ChildProcess, localPort: number, remotePort: number, cancellation: vscode.CancellationToken): Promise<number | undefined> {
+    if (cancellation.isCancellationRequested || process.exitCode !== null || process.signalCode !== null) {
+        return Promise.resolve(undefined);
     }
-    return new Promise<WaitForOutputResult>((resolve) => {
+    return new Promise<number | undefined>((resolve) => {
         let output = '';
         let settled = false;
-        let timer = startTimeout(STARTUP_TIMEOUT_MS);
-        const finish = (result: WaitForOutputResult) => {
+        const timer = setTimeout(() => finish(undefined), STARTUP_TIMEOUT_MS);
+        timer.unref();
+        const finish = (port: number | undefined) => {
             if (settled) {
                 return;
             }
             settled = true;
             clearTimeout(timer);
+            cancelListener.dispose();
             process.stdout?.off('data', onData);
             process.off('close', onClose);
             process.off('error', onError);
-            resolve(result);
+            resolve(port);
         };
         const onData = (data: Buffer | string) => {
             const candidate = output + data.toString();
-            if (pattern.test(candidate)) {
-                finish(WaitForOutputResult.Success);
-                return;
+            // Require a complete line so a split port number is never published.
+            const pattern = /(?:^|\n)Forwarding[ \t]+from[ \t]+(?:127\.0\.0\.1|\[::1\]):(\d+)[ \t]+->[ \t]+(\d+)[ \t]*(?=\r?\n)/g;
+            let match: RegExpExecArray | null;
+            while ((match = pattern.exec(candidate)) !== null) {
+                const port = Number(match[1]);
+                if (isValidRemotePort(port) && (localPort === 0 || port === localPort) && Number(match[2]) === remotePort) {
+                    finish(port);
+                    return;
+                }
             }
             output = candidate.slice(-4096);
         };
-        const onClose = () => finish(WaitForOutputResult.ProcessExited);
-        const onError = () => finish(WaitForOutputResult.ProcessExited);
-        void authPrompt.then(() => {
-            if (!settled) {
-                clearTimeout(timer);
-                timer = startTimeout(AUTHENTICATION_TIMEOUT_MS);
-            }
-        });
+        const onClose = () => finish(undefined);
+        const onError = () => finish(undefined);
         process.stdout?.on('data', onData);
         process.once('close', onClose);
         process.once('error', onError);
-
-        function startTimeout(duration: number): NodeJS.Timeout {
-            const timeout = setTimeout(() => finish(WaitForOutputResult.ProcessExited), duration);
-            timeout.unref();
-            return timeout;
-        }
+        const cancelListener = cancellation.onCancellationRequested(() => finish(undefined));
     });
 }
 

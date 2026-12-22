@@ -6,20 +6,23 @@ import { PassThrough } from 'stream';
 import { impl } from '../../src/api/implementation/kubectl/v1';
 import { KubectlV1 } from '../../src/api/contract/kubectl/v1';
 import type { Kubectl } from '../../src/kubectl';
-import type { PortForwardStatusBarManager } from '../../src/components/kubectl/port-forward-ui';
+import { PortForwardStatusBarManager } from '../../src/components/kubectl/port-forward-ui';
 import { monitorForAuthPrompt } from '../../src/shell';
 import type { ChildProcess } from '../../src/process';
 import { kubeChannel } from '../../src/kubeChannel';
 
 suite('Kubectl v1 compatibility', () => {
     let sandbox: sinon.SinonSandbox;
+    let cancellation: vscode.CancellationTokenSource;
 
     setup(() => {
         sandbox = sinon.createSandbox();
         sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+        cancellation = new vscode.CancellationTokenSource();
+        sandbox.stub(vscode.window, 'withProgress').callsFake(async (_options, task) => task({ report: () => {} }, cancellation.token));
     });
 
-    teardown(() => sandbox.restore());
+    teardown(() => { cancellation.dispose(); sandbox.restore(); });
 
     test('preserves the missing-binary failure sentinel', async () => {
         const api = impl({ resolveLegacyCommand: sinon.stub().resolves(undefined) } as unknown as Kubectl, {} as PortForwardStatusBarManager);
@@ -105,7 +108,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('0.1:9000 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a'], sinon.match.func);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a']);
     });
 
     test('recognizes readiness before truncating a large output chunk', async () => {
@@ -148,7 +151,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80'], sinon.match.func);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80']);
     });
 
     test('preserves local port zero for automatic allocation', async () => {
@@ -159,32 +162,22 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('Forwarding from 127.0.0.1:49152 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '0:80', '--namespace', 'default'], sinon.match.func);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '0:80', '--namespace', 'default']);
     });
 
-    test('uses a bounded device-code authentication deadline', async () => {
+    test('allows silent browser authentication to finish after the old startup deadline', async () => {
         const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
         const child = childProcess();
-        let reportAuthPrompt: (() => void) | undefined;
-        const spawnCommandArgs = sinon.stub().callsFake(async (_args, onAuthPrompt?: () => void) => {
-            reportAuthPrompt = onAuthPrompt;
-            return { resultKind: 'exec-child-process-started', childProcess: child };
-        });
+        const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
         const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
         const result = api.portForward('api-0', 'default', 9000, 80);
 
-        await clock.tickAsync(10000);
-        assert.ok(reportAuthPrompt);
-        reportAuthPrompt();
-        await clock.tickAsync(5001);
+        await clock.tickAsync(60000);
         sinon.assert.notCalled(child.kill);
-        await clock.tickAsync(15 * 60 * 1000 - 5002);
-        sinon.assert.notCalled(child.kill);
-        child.kill.callsFake(() => { child.emit('close', null); return true; });
-        await clock.tickAsync(1);
-
-        assert.strictEqual(await result, undefined);
-        sinon.assert.calledOnce(child.kill);
+        child.stdout.write('Forwarding from [::1]:9000 -> 80\n');
+        const forwarding = await result;
+        assert.ok(forwarding);
+        forwarding.dispose();
     });
 
     test('terminates a port-forward process that never becomes ready', async () => {
@@ -195,7 +188,9 @@ suite('Kubectl v1 compatibility', () => {
         const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
         const result = api.portForward('api-0', 'team-a', 9000, 80);
 
-        await clock.tickAsync(15001);
+        await clock.tickAsync(15 * 60 * 1000 - 1);
+        sinon.assert.notCalled(child.kill);
+        await clock.tickAsync(1);
 
         assert.strictEqual(await result, undefined);
         sinon.assert.calledOnce(child.kill);
@@ -221,11 +216,85 @@ suite('Kubectl v1 compatibility', () => {
             sinon.assert.notCalled(child.kill);
             // Repeated prompts must not reset the bounded authentication deadline.
             child.stderr.write(`Please visit the following URL in your browser: ${url}\n`);
-            await clock.tickAsync(15 * 60 * 1000 - 5001);
+            await clock.tickAsync(15 * 60 * 1000 - 15001);
             assert.strictEqual(await result, undefined);
             sinon.assert.calledOnce(child.kill);
         });
     }
+
+    test('cancels a silent authentication wait and removes readiness listeners', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = childProcess();
+        child.kill.callsFake(() => { child.emit('close', null); return true; });
+        const api = impl({ spawnCommandArgs: sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child }) } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'default', 9000, 80);
+        await clock.tickAsync(30000);
+        cancellation.cancel();
+        assert.strictEqual(await result, undefined);
+        sinon.assert.calledOnce(child.kill);
+        assert.strictEqual(child.stdout.listenerCount('data'), 0);
+        assert.strictEqual(child.listenerCount('close'), 0);
+        assert.strictEqual(child.listenerCount('error'), 0);
+        await clock.tickAsync(15 * 60 * 1000);
+        sinon.assert.calledOnce(child.kill);
+    });
+
+    test('registers concurrent automatic allocations separately using their actual ports', async () => {
+        const status = { show: sandbox.stub(), hide: sandbox.stub(), text: '', tooltip: '', command: '' };
+        const manager = PortForwardStatusBarManager.init(status as unknown as vscode.StatusBarItem);
+        const register = sandbox.spy(manager, 'registerPortForward');
+        const first = childProcess();
+        const second = childProcess();
+        const spawn = sinon.stub();
+        spawn.onFirstCall().resolves({ resultKind: 'exec-child-process-started', childProcess: first });
+        spawn.onSecondCall().resolves({ resultKind: 'exec-child-process-started', childProcess: second });
+        const api = impl({ spawnCommandArgs: spawn } as unknown as Kubectl, manager);
+        const options = { showInUI: { location: 'status-bar' as const } };
+        const a = api.portForward('api-0', 'default', 0, 80, options);
+        const b = api.portForward('api-0', 'default', 0, 80, options);
+        first.stdout.write('Forwarding from 127.0.0.1:491');
+        first.stdout.write('52 -> 80\n');
+        second.stdout.write('Forwarding from [::1]:49153 -> 80\r\n');
+        const [forwardA, forwardB] = await Promise.all([a, b]);
+        assert.ok(forwardA && forwardB);
+        assert.deepStrictEqual(register.getCalls().map((call) => call.args[0].localPort).sort(), [49152, 49153]);
+        assert.notStrictEqual(register.firstCall.returnValue, register.secondCall.returnValue);
+        assert.ok(status.tooltip.includes('2 port forwarding'));
+        forwardA.dispose();
+        assert.ok(status.tooltip.includes('1 port forwarding'));
+        sinon.assert.notCalled(second.kill);
+        forwardB.dispose();
+        sinon.assert.calledOnce(first.kill);
+        sinon.assert.calledOnce(second.kill);
+    });
+
+    test('ignores malformed, partial, and unrelated readiness ports', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = childProcess();
+        const manager = { registerPortForward: sandbox.stub().returns('session'), unregisterPortForward: sandbox.stub() };
+        const api = impl({ spawnCommandArgs: sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child }) } as unknown as Kubectl, manager as unknown as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'default', 0, 80, { showInUI: { location: 'status-bar' } });
+        child.stdout.write('Forwarding from 127.0.0.1:0 -> 80\nForwarding from 127.0.0.1:65536 -> 80\nForwarding from 127.0.0.1:49152 -> 81\nForwarding from 127.0.0.1:491');
+        await clock.tickAsync(1);
+        sinon.assert.notCalled(manager.registerPortForward);
+        child.stdout.write('52 -> 80\n');
+        const forwarding = await result;
+        assert.ok(forwarding);
+        assert.strictEqual(manager.registerPortForward.firstCall.args[0].localPort, 49152);
+        forwarding.dispose();
+    });
+
+    test('escalates cancellation when the authenticating process ignores termination', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = childProcess();
+        const api = impl({ spawnCommandArgs: sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child }) } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'default', 9000, 80);
+        await clock.tickAsync(1);
+        cancellation.cancel();
+        await clock.tickAsync(2000);
+        assert.strictEqual(await result, undefined);
+        assert.deepStrictEqual(child.kill.getCalls().map((call) => call.args), [[], ['SIGKILL']]);
+    });
 });
 
 function childProcess() {
