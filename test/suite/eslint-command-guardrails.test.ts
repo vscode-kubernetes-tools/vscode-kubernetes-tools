@@ -6,6 +6,10 @@ import { ESLint } from 'eslint';
 const workspaceRoot = path.resolve(__dirname, '../../..');
 
 const unsafeTypeScript = [
+    'class Options { get shell() { return "/bin/sh"; } } void Options;',
+    'declare const enabled: boolean; class Options { get shell() { return enabled; } } void Options;',
+    'class Options { get shell() { if (true) { return true; } return false; } } void Options;',
+    'abstract class Options { abstract get shell(): boolean; } void Options;',
     'class Options { shell = "/bin/sh"; } void Options;',
     'declare function enabled(): boolean; class Options { shell = enabled(); } void Options;',
     'class Options { constructor(public shell: string = "/bin/sh") {} } void Options;',
@@ -69,9 +73,13 @@ const safeTypeScript = [
     'class RequiredFalseOptions { constructor(public shell: false) {} }',
     'class DisabledField { shell = false; }',
     'void ServiceContext; void FalseOptions; void RequiredFalseOptions; void DisabledField;',
+    'class SafeGetter { get shell() { return false; } } void SafeGetter;',
 ].join('\n');
 
 const unsafeJavaScript = [
+    'class Options { get shell() { return "/bin/sh"; } } void Options;',
+    'class Options { get shell() { return process.env.SHELL; } } void Options;',
+    'class Options { get shell() { if (true) { return true; } return false; } } void Options;',
     'class Options { shell = "/bin/sh"; } void Options;',
     'class Options { shell = Boolean(process.env.ENABLE_SHELL); } void Options;',
     'class Options { constructor() { this.shell = true; } } void Options;',
@@ -137,6 +145,16 @@ suite('ESLint command guardrails', () => {
                 'module[`require`](name);',
                 'const method = "require"; module[method](name);',
                 'const load = module.require; load("child_process");',
+                'const { sendText: send } = terminal; send.call(terminal, command);',
+                'const { ["send" + "Text"]: send } = terminal;',
+                'const { require: load } = module; load.call(module, "child_process");',
+                '({ require: load } = module);',
+                'process.mainModule.require("child_process");',
+                'const { createRequire: load } = modules;',
+                'modules.createRequire(__filename)("child_process");',
+                'const load = require; load("node:child_process");',
+                'const load = require.bind(null); load("child_process");',
+                'function capture() { return require; }',
             ]) {
                 const [result] = await eslint.lintText(source, { filePath: path.join(workspaceRoot, `src/shell.${extension}`) });
                 assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/no-command-member-bypass'), `${source}: ${JSON.stringify(result.messages)}`);
@@ -165,6 +183,35 @@ suite('ESLint command guardrails', () => {
         }
         const [normal] = await eslint.lintText('import { spawn } from "child_process";', { filePath: path.join(workspaceRoot, 'src/shell.ts') });
         assert.ok(normal.messages.some((message) => message.ruleId === 'no-restricted-imports'));
+    });
+
+    test('blocks alternate loaders and runtime adapter imports outside v1', async () => {
+        const eslint = lintTextEngine();
+        for (const extension of ['ts', 'js']) {
+            for (const source of [
+                'import { createRequire } from "node:module";',
+                'import * as modules from "module";',
+                'const modules = require("node:module");',
+                'import("node:module");',
+                'import { executeLegacyShellCommand } from "./api/implementation/legacy-shell";',
+                'const adapter = require("./api/implementation/legacy-shell.js");',
+                'import("./api/implementation/legacy-shell");',
+                'export * from "./api/implementation/legacy-shell";',
+            ]) {
+                // JavaScript imports need module parsing; the production rule is the same.
+                const engine = extension === 'js' ? new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs', overrideConfig: { languageOptions: { sourceType: 'module' } } }) : eslint;
+                const [result] = await engine.lintText(source, { filePath: path.join(workspaceRoot, `src/shell.${extension}`) });
+                assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/restricted-command-modules'), `${source}: ${JSON.stringify(result.messages)}`);
+            }
+        }
+        for (const tool of ['helm', 'kubectl']) {
+            const [result] = await eslint.lintText('import { executeLegacyShellCommand } from "../legacy-shell";', { filePath: path.join(workspaceRoot, `src/api/implementation/${tool}/v1.ts`) });
+            assert.strictEqual(result.errorCount, 0, JSON.stringify(result.messages));
+        }
+        const [types] = await eslint.lintText('import type { LegacyShellOptions } from "./api/implementation/legacy-shell";', { filePath: path.join(workspaceRoot, 'src/helm.exec.ts') });
+        assert.strictEqual(types.errorCount, 0, JSON.stringify(types.messages));
+        const [runtime] = await eslint.lintText('import { executeLegacyShellCommand } from "./api/implementation/legacy-shell";', { filePath: path.join(workspaceRoot, 'src/helm.exec.ts') });
+        assert.ok(runtime.messages.some((message) => message.ruleId === 'command-guardrails/restricted-command-modules'));
     });
 });
 

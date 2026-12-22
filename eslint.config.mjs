@@ -4,6 +4,7 @@ import tsPlugin from "@typescript-eslint/eslint-plugin";
 import { getPropertyName, getStaticValue } from "@eslint-community/eslint-utils";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import path from "node:path";
 
 const configRoot = fileURLToPath(new URL(".", import.meta.url));
 const shellOptionMessage = "Set process shell options to the literal false value or omit them; pass executable arguments separately.";
@@ -20,14 +21,71 @@ const commandGuardrails = {
                 },
             },
             create(context) {
+                const checkName = (node, name) => {
+                    if (name === "sendText") {
+                        context.report({ node, messageId: "terminal" });
+                    }
+                    if (["require", "createRequire", "mainModule"].includes(name)) {
+                        context.report({ node, messageId: "require" });
+                    }
+                };
                 return {
                     MemberExpression(node) {
-                        const name = getPropertyName(node, context.sourceCode.getScope(node));
-                        if (name === "sendText") {
-                            context.report({ node, messageId: "terminal" });
+                        checkName(node, getPropertyName(node, context.sourceCode.getScope(node)));
+                    },
+                    Property(node) {
+                        if (node.parent.type === "ObjectPattern") {
+                            checkName(node, getPropertyName(node, context.sourceCode.getScope(node)));
                         }
-                        if (name === "require" && node.object.type === "Identifier" && node.object.name === "module") {
+                    },
+                    Identifier(node) {
+                        if (node.name !== "require" || (node.parent.type === "CallExpression" && node.parent.callee === node)) {
+                            return;
+                        }
+                        const reference = context.sourceCode.getScope(node).references.find((candidate) => candidate.identifier === node);
+                        if (reference && (!reference.resolved || reference.resolved.defs.length === 0)) {
                             context.report({ node, messageId: "require" });
+                        }
+                    },
+                };
+            },
+        },
+        "restricted-command-modules": {
+            meta: {
+                type: "problem",
+                schema: [],
+                messages: {
+                    loader: "Alternate Node module loaders are prohibited; use statically checked imports.",
+                    legacy: "Only released Helm/Kubectl v1 implementations may import the legacy shell adapter at runtime.",
+                },
+            },
+            create(context) {
+                const filename = path.resolve(context.filename);
+                const adapter = path.join(configRoot, "src/api/implementation/legacy-shell");
+                const runtimeAllowed = ["helm", "kubectl"].some((tool) => filename === path.join(configRoot, `src/api/implementation/${tool}/v1.ts`));
+                const check = (node, source, typeOnly = false) => {
+                    if (typeof source !== "string") {
+                        return;
+                    }
+                    if (["module", "node:module"].includes(source)) {
+                        context.report({ node, messageId: "loader" });
+                    }
+                    const resolved = path.resolve(path.dirname(filename), source).replace(/\.(?:[cm]?js|ts)$/, "");
+                    if (resolved === adapter && !runtimeAllowed && !(typeOnly && filename === path.join(configRoot, "src/helm.exec.ts"))) {
+                        context.report({ node, messageId: "legacy" });
+                    }
+                };
+                return {
+                    ImportDeclaration(node) {
+                        check(node, node.source.value, node.importKind === "type" || (node.specifiers.length > 0 && node.specifiers.every((specifier) => specifier.importKind === "type")));
+                    },
+                    ExportNamedDeclaration(node) { check(node, node.source?.value); },
+                    ExportAllDeclaration(node) { check(node, node.source.value); },
+                    ImportExpression(node) { check(node, node.source.value); },
+                    TSImportEqualsDeclaration(node) { check(node, node.moduleReference.expression?.value, node.importKind === "type"); },
+                    CallExpression(node) {
+                        if (node.callee.type === "Identifier" && node.callee.name === "require") {
+                            check(node, node.arguments[0]?.value);
                         }
                     },
                 };
@@ -125,11 +183,14 @@ const commandGuardrails = {
                     ForOfStatement(node) {
                         checkAssignmentTarget(node.left, false);
                     },
-                    MethodDefinition(node) {
-                        if (node.kind === "get" && isShellProperty(node) && node.value.body.body.some((statement) =>
-                            statement.type === "ReturnStatement" && getStaticValue(statement.argument, scope(statement))?.value === true
-                        )) {
-                            context.report({ node, messageId: "unsafe" });
+                    "MethodDefinition, TSAbstractMethodDefinition"(node) {
+                        if (node.kind === "get" && isShellProperty(node)) {
+                            const statements = node.value.body?.body;
+                            const statement = statements?.length === 1 ? statements[0] : undefined;
+                            if (statement?.type !== "ReturnStatement" || !statement.argument ||
+                                getStaticValue(statement.argument, scope(statement))?.value !== false) {
+                                context.report({ node, messageId: "unsafe" });
+                            }
                         }
                     },
                     Property(node) {
@@ -266,6 +327,7 @@ export default [
             "spaced-comment": "warn",
             "command-guardrails/no-unverified-shell-option": "error",
             "command-guardrails/no-command-member-bypass": "error",
+            "command-guardrails/restricted-command-modules": "error",
             "no-restricted-imports": [
                 "error",
                 {
@@ -355,6 +417,7 @@ export default [
         rules: {
             "command-guardrails/no-unverified-shell-option": "error",
             "command-guardrails/no-command-member-bypass": "error",
+            "command-guardrails/restricted-command-modules": "error",
             "no-restricted-imports": [
                 "error",
                 {
