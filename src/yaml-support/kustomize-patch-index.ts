@@ -51,42 +51,27 @@ interface IndexEntry {
 }
 const patchesByKustomization = new Map<string, IndexEntry>();
 
-// Keys with a single-file read in flight, against the generation of the most recent such
-// read. A first read publishes nothing until it lands, so patchesByKustomization does not
-// know about it yet; without this a reconciling scan would have no sign of the key at all
-// and would leave it alone, and the read would then publish paths for a kustomization the
-// scan had just established was gone. Tracked separately so that such a key is in the
-// scan's scope and gets an answer like any other.
+// The read in flight for each key, if there is one. A first read publishes nothing until it
+// lands, so patchesByKustomization does not know about its key yet; this is how a scan or a
+// folder operation finds it.
 //
-// The generation is what makes this safe when reads for one key overlap: a bare set has a
-// single entry for the key, so the first read to finish would clear the tracking the ones
-// still in flight depend on. Only the read that owns the entry removes it, which is always
-// the last one to have started. It keeps the read's URI, for the same reason as the index.
+// There is at most one per key that counts. Starting a read supersedes the one before it,
+// as does anything else that settles what we know about the key, such as a delete. A
+// superseded read writes nothing, and whoever was waiting on it is let go at once rather
+// than when it lands, since a read of a share that has gone away may never do so.
+//
+// So a key's answer always belongs to the newest claim on it, and a claim that needs an
+// answer comes with a read of its own. No read depends on a scan surviving to commit it,
+// which is what lets scans overlap: one stuck on a file holds up that file and no other.
 interface PendingRead {
-    readonly generation: number;
     readonly uri: vscode.Uri;
+    readonly supersede: () => void;
 }
 const pendingReads = new Map<string, PendingRead>();
 
-// Reads are asynchronous and can overlap, so a slow read of an earlier revision could
-// otherwise finish last and republish stale paths. Every attempt to change what we know
-// about a kustomization takes a new token; only the newest token may write.
-const generations = new Map<string, number>();
-
-// Scans run one at a time. A scan claims every key it reads, which invalidates any
-// single-file read already in flight for that key, so the scan's own answer is then the
-// only one there is. Were a newer scan able to overtake it, that answer would be thrown
-// away -- and the newer scan's walk need not return the key at all, so nothing would
-// answer for it. Instead a rescan asked for while one is running waits for it and then
-// runs once, for every caller that asked in the meantime: it starts from what the earlier
-// scan committed, so it has nothing to undo.
-let runningScan: Promise<void> | undefined;
-let queuedScan: Promise<void> | undefined;
-
-// The keys the running scan has taken into scope and not yet committed. A key the walk
-// found for the first time is in no other set until the commit, and the directory-
-// operation gate below has to be able to see it.
-let scanningKeys: ReadonlySet<string> = new Set();
+// Scans that have not finished, and how many of those are still walking the workspace.
+const activeScans = new Set<Promise<void>>();
+let walksInProgress = 0;
 
 let allPatchPaths = new Set<string>();
 
@@ -111,13 +96,12 @@ function covers(target: vscode.Uri, key: string): boolean {
     return target.scheme === 'file' && isAtOrUnder(key, normalisePath(target.fsPath));
 }
 
-// Every kustomization we might publish: not only the ones already indexed, but a first
-// read still in flight and a key the running scan has found but not committed. Either of
-// those can land after its folder has gone, with bytes read before it went, and nothing
-// else would come back for it -- the watcher does not report the files inside a deleted
-// folder. So a folder operation, or a folder closing, has to reach all three.
-function keysInPlay(): string[] {
-    return [...patchesByKustomization.keys(), ...pendingReads.keys(), ...scanningKeys];
+// Every kustomization we might publish: the ones already indexed, and those with a read in
+// flight. The latter can land after its folder has gone, with bytes read before it went, and
+// nothing else would come back for it -- the watcher does not report the files inside a
+// deleted folder. So a folder operation, or a folder closing, has to reach both.
+function keysInPlay(): Set<string> {
+    return new Set([...patchesByKustomization.keys(), ...pendingReads.keys()]);
 }
 
 // Whether `candidate` is `container` itself or sits somewhere beneath it. Compared a
@@ -144,9 +128,7 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
     watcher.onDidChange(reindexOne, undefined, context.subscriptions);
     watcher.onDidDelete((uri) => {
         const key = normalisePath(uri.fsPath);
-        // Take a token as well, so that a read still in flight can't resurrect the entry.
-        generations.set(key, nextGeneration(key));
-        patchesByKustomization.delete(key);
+        drop(key);
         republish();
     }, undefined, context.subscriptions);
 
@@ -170,11 +152,11 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
     // at the call site in extension.ts for why that matters.
     await rescan();
 
-    // An event during that scan queues another, for something the first walk may have
-    // passed already, so the index is not populated until that one is done too. Its failure
-    // is not ours to report: the first scan succeeded, and that is what we were asked for.
-    while (queuedScan || runningScan) {
-        await (queuedScan ?? runningScan)?.catch(() => undefined);
+    // An event during that scan starts another, for something the first walk may have passed
+    // already, so the index is not populated until that one is done too. Its failure is not
+    // ours to report: the first scan succeeded, and that is what we were asked for.
+    while (activeScans.size > 0) {
+        await Promise.allSettled(activeScans);
     }
 }
 
@@ -189,72 +171,62 @@ function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
 // outside the workspace, so anything newly relevant was already indexed under its
 // previous path.
 //
-// Unless a scan is running. Then a kustomization may be known to nothing but a walk that
-// has not returned -- an earlier rename took its old key out, say -- and that walk may
-// report it at the path this rename moves it from. So a rename during a scan always asks
-// for another. They coalesce, so a run of renames costs one more scan and not one each.
+// Unless a walk is in progress. Then a kustomization may be known to nothing but that walk
+// -- an earlier rename took its old key out, say -- and the walk may report it at the path
+// this rename moves it from. So a rename during a walk always asks for another.
 function filesRenamed(files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> {
-    const scanning = runningScan !== undefined;
+    const walking = walksInProgress > 0;
     const dropped = dropKeysUnder(files.map((file) => file.oldUri));
-    return scanning ? rescan() : dropped;
+    return walking ? rescan() : dropped;
 }
 
 // Nothing is at the old paths any more, so every key under them goes now, before the
-// reconciling scan: the callbacks above do not wait for that scan, and it may queue, stall
-// in its walk, or fail. Each key also takes a token, so a read or a scan in flight for it
-// stands aside instead of publishing bytes it read before the folder went. The scan still
-// runs, for whatever a rename moved to its new path -- the watcher reports the folder, not
-// the files in it, so that is how they are found.
+// reconciling scan: the callbacks above do not wait for that scan, and it may stall in its
+// walk, or fail. The scan still runs, for whatever a rename moved to its new path -- the
+// watcher reports the folder, not the files in it, so that is how they are found.
 function dropKeysUnder(targets: readonly vscode.Uri[]): Promise<void> {
-    const covered = keysInPlay().filter((key) => targets.some((target) => covers(target, key)));
+    const covered = [...keysInPlay()].filter((key) => targets.some((target) => covers(target, key)));
     if (covered.length === 0) {
         return Promise.resolve();
     }
-    for (const key of covered) {
-        generations.set(key, nextGeneration(key));
-        patchesByKustomization.delete(key);
-    }
+    covered.forEach(drop);
     republish();
     return rescan();
 }
 
 // A removed folder's entries go at once rather than when the reconciling scan gets to
-// them: that scan may queue behind one already running, and until it commits the folder's
-// patch paths would still be suppressing diagnostics. Each key taken out also takes a
-// token, so a read or a scan already in flight for it stands aside instead of putting it
-// back. The scan still runs, for what a folder being added brings in.
+// them: until it does, the folder's patch paths would still be suppressing diagnostics. The
+// scan still runs, for what a folder being added brings in.
 function workspaceFoldersChanged(): Promise<void> {
     const roots = currentRoots();
-    let pruned = false;
-    for (const key of keysInPlay()) {
-        if (!isUnderARoot(key, roots)) {
-            generations.set(key, nextGeneration(key));
-            pruned = patchesByKustomization.delete(key) || pruned;
-        }
-    }
-    if (pruned) {
-        republish();
-    }
+    [...keysInPlay()].filter((key) => !isUnderARoot(key, roots)).forEach(drop);
+    republish();
     return rescan();
 }
 
-function rescan(): Promise<void> {
-    if (!runningScan) {
-        runningScan = scan().finally(() => { runningScan = undefined; });
-        return runningScan;
-    }
-    if (!queuedScan) {
-        const next = () => {
-            queuedScan = undefined;
-            return rescan();
-        };
-        queuedScan = runningScan.then(next, next);
-    }
-    return queuedScan;
+// Forgets a key, and sees to it that a read in flight for it cannot bring it back.
+function drop(key: string): void {
+    pendingReads.get(key)?.supersede();
+    patchesByKustomization.delete(key);
 }
 
+function rescan(): Promise<void> {
+    const running: Promise<void> = scan().finally(() => { activeScans.delete(running); });
+    activeScans.add(running);
+    return running;
+}
+
+// Scans may overlap, and need no ordering between them. Each reads every key it takes into
+// scope, so whichever claims a key last also has the newest answer for it, and one whose
+// walk returns late only asks again about files that may have moved on since.
 async function scan(): Promise<void> {
-    const kustomizations = await forTesting.findFiles(KUSTOMIZATION_GLOB);
+    let kustomizations: vscode.Uri[];
+    walksInProgress++;
+    try {
+        kustomizations = await forTesting.findFiles(KUSTOMIZATION_GLOB);
+    } finally {
+        walksInProgress--;
+    }
 
     // What this scan will decide. The walk's results are a snapshot, and by the time it
     // returns that snapshot has already aged: an entry may have been published while we
@@ -262,15 +234,7 @@ async function scan(): Promise<void> {
     // are keys in play that the walk does not account for, and the walk cannot settle
     // either -- whether the file is there now is a question to ask again, not one its
     // results answer. So they join the scan's scope and are read like any other key.
-    // Reading is the whole answer: paths mean it is there, nothing means it is not, and
-    // the commit below does not care which of the two put a key in scope.
-    //
-    // With one exception, which is a key outside every current workspace folder. The walk
-    // only covers those folders, so such a key is one whose folder has been closed, and the
-    // file being readable says nothing about whether we should still trust it: the folder
-    // is no longer watched, and what it names would sit in the global suppression set for
-    // the rest of the session. It is claimed like the rest, so that a read in flight for
-    // it cannot publish, but it is not read: it is committed as absent.
+    // Reading is the whole answer: paths mean it is there, nothing means it is not.
     const scope = new Map<string, vscode.Uri>();
     for (const uri of kustomizations) {
         scope.set(normalisePath(uri.fsPath), uri);
@@ -288,61 +252,14 @@ async function scan(): Promise<void> {
         }
     }
 
-    // Claim every key this scan will decide, before any reading starts, so that the later
-    // read always wins: a single-file read beginning after this point takes a newer token
-    // and the commit below stands aside for it, while one that began earlier finds its
-    // token superseded and discards its own result. The claim is taken in the same turn
-    // as the scope above, so nothing can enter between the two.
-    const claimed = new Map<string, number>();
-    for (const key of scope.keys()) {
-        const token = nextGeneration(key);
-        generations.set(key, token);
-        claimed.set(key, token);
-    }
-    scanningKeys = new Set(scope.keys());
-    try {
-        await readAndCommit(scope, claimed);
-    } finally {
-        scanningKeys = new Set();
-    }
-}
-
-async function readAndCommit(scope: ReadonlyMap<string, vscode.Uri>, claimed: ReadonlyMap<string, number>): Promise<void> {
-    // Read into a private map: nothing reaches the index until every read is done, so the
-    // index is never left empty or half-populated while we work.
-    const roots = currentRoots();
-    const scanned = new Map<string, readonly string[]>();
-    await Promise.all(Array.from(scope, async ([key, uri]) => {
-        if (!isUnderARoot(key, roots)) {
-            return;
-        }
-        const paths = await readPatchPaths(uri);
-        if (paths) {
-            scanned.set(key, paths);
-        }
+    // Every read starts in the same turn as the scope is taken, so nothing can enter
+    // between the two, and a watcher's read that starts after this supersedes ours. Each
+    // key is committed as its read lands, so that a stalled one keeps back only itself; an
+    // entry already indexed stays as it was until then.
+    await Promise.all(Array.from(scope.values(), async (uri) => {
+        await indexKustomization(uri);
+        republishSoon();
     }));
-
-    // Commit synchronously, skipping anything a newer read has claimed in the meantime.
-    // A key that appeared after the claim above is not in scope at all, so the watcher's
-    // read of it stands: it is newer than anything this scan looked at.
-    //
-    // The roots are taken again here: the ones above were taken before the reads, and a
-    // folder closed while we were reading would otherwise be published from that older
-    // answer. The commit is synchronous, so nothing can close a folder between this check
-    // and the write.
-    const rootsNow = currentRoots();
-    for (const key of scope.keys()) {
-        if (generations.get(key) !== claimed.get(key)) {
-            continue;
-        }
-        const paths = isUnderARoot(key, rootsNow) ? scanned.get(key) : undefined;
-        if (paths) {
-            patchesByKustomization.set(key, { uri: scope.get(key)!, paths });
-        } else {
-            patchesByKustomization.delete(key);
-        }
-    }
-
     republish();
 }
 
@@ -351,38 +268,43 @@ async function reindexOne(uri: vscode.Uri): Promise<void> {
     republish();
 }
 
+// Reads one kustomization and records what it says, unless something newer has claimed the
+// key by the time the read lands. Returns as soon as either has happened.
 async function indexKustomization(uri: vscode.Uri): Promise<void> {
     const key = normalisePath(uri.fsPath);
-    const generation = nextGeneration(key);
-    generations.set(key, generation);
+    pendingReads.get(key)?.supersede();
 
-    pendingReads.set(key, { generation, uri });
-    let paths: readonly string[] | undefined;
-    try {
-        // The watcher only reports files under the open folders, so this is a backstop,
-        // for the same reason the scan has it: a key outside them is not ours to index.
-        paths = isUnderARoot(key, currentRoots()) ? await readPatchPaths(uri) : undefined;
-    } finally {
-        // Only if no later read has taken the key over: that one is still in flight and
-        // still needs a scan to be able to find it.
-        if (pendingReads.get(key)?.generation === generation) {
-            pendingReads.delete(key);
-        }
-    }
+    let superseded = false;
+    await new Promise<void>((resolve) => {
+        pendingReads.set(key, {
+            uri,
+            supersede: () => {
+                superseded = true;
+                pendingReads.delete(key);
+                resolve();
+            },
+        });
 
-    if (generations.get(key) !== generation) {
-        return;  // superseded while we were reading
-    }
-    // Again at publication, for the same reason as the scan's commit: the folder may have
-    // closed while we were reading.
-    if (!isUnderARoot(key, currentRoots())) {
-        paths = undefined;
-    }
-    if (paths) {
-        patchesByKustomization.set(key, { uri, paths });
-    } else {
-        patchesByKustomization.delete(key);
-    }
+        // A key outside every open folder is one whose folder has been closed. The file
+        // being readable says nothing about whether we should still trust it: the folder is
+        // no longer watched, and what it names would sit in the global suppression set for
+        // the rest of the session. So it is not read, and is recorded as absent.
+        const reading = isUnderARoot(key, currentRoots()) ? readPatchPaths(uri) : Promise.resolve(undefined);
+        reading.then((result) => {
+            if (!superseded) {
+                pendingReads.delete(key);
+                // Again now that the read has landed, as the folder may have closed since.
+                // This and the write are in one turn, so nothing can come between them.
+                const paths = isUnderARoot(key, currentRoots()) ? result : undefined;
+                if (paths) {
+                    patchesByKustomization.set(key, { uri, paths });
+                } else {
+                    patchesByKustomization.delete(key);
+                }
+            }
+            resolve();
+        });
+    });
 }
 
 // The open workspace folders, as normalised keys. Only file-scheme folders: the index
@@ -439,11 +361,22 @@ async function readPatchPaths(uri: vscode.Uri): Promise<readonly string[] | unde
     }
 }
 
-function nextGeneration(key: string): number {
-    return (generations.get(key) ?? 0) + 1;
+// How long a scan lets changes gather before publishing them, when it is not yet done.
+const REPUBLISH_DELAY_MS = 50;
+
+let republishTimer: NodeJS.Timeout | undefined;
+
+// For a scan's reads, which land one by one. Each change published costs consumers a
+// re-lint of every open document, so those landing together are published together, without
+// waiting for any that stall.
+function republishSoon(): void {
+    republishTimer ??= setTimeout(republish, REPUBLISH_DELAY_MS);
 }
 
 function republish(): void {
+    clearTimeout(republishTimer);
+    republishTimer = undefined;
+
     const combined = new Set<string>();
     for (const { paths } of patchesByKustomization.values()) {
         for (const p of paths) {
