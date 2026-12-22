@@ -169,6 +169,13 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
     // populated before it decides anything about the documents already open. See the note
     // at the call site in extension.ts for why that matters.
     await rescan();
+
+    // An event during that scan queues another, for something the first walk may have
+    // passed already, so the index is not populated until that one is done too. Its failure
+    // is not ours to report: the first scan succeeded, and that is what we were asked for.
+    while (queuedScan || runningScan) {
+        await (queuedScan ?? runningScan)?.catch(() => undefined);
+    }
 }
 
 // The handlers for the workspace events above, kept apart from the wiring so that tests
@@ -181,8 +188,15 @@ function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
 // Only the old side is worth testing: a rename cannot bring in a kustomization from
 // outside the workspace, so anything newly relevant was already indexed under its
 // previous path.
+//
+// Unless a scan is running. Then a kustomization may be known to nothing but a walk that
+// has not returned -- an earlier rename took its old key out, say -- and that walk may
+// report it at the path this rename moves it from. So a rename during a scan always asks
+// for another. They coalesce, so a run of renames costs one more scan and not one each.
 function filesRenamed(files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> {
-    return dropKeysUnder(files.map((file) => file.oldUri));
+    const scanning = runningScan !== undefined;
+    const dropped = dropKeysUnder(files.map((file) => file.oldUri));
+    return scanning ? rescan() : dropped;
 }
 
 // Nothing is at the old paths any more, so every key under them goes now, before the

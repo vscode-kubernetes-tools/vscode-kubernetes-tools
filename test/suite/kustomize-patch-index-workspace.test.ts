@@ -592,13 +592,19 @@ suite("Kustomize patch index, paths whose case matters", () => {
 
     const originalReadFile = index.forTesting.readFile;
     const originalCaseInsensitive = index.forTesting.pathsAreCaseInsensitive;
+    const originalWorkspaceFolders = index.forTesting.workspaceFolders;
 
     teardown(async () => {
         index.forTesting.readFile = originalReadFile;
         index.forTesting.pathsAreCaseInsensitive = originalCaseInsensitive;
-        // Keys taken while keys were lower-cased are not under the real-case roots, so a
-        // folder-change pass prunes them, and then rescans.
-        await index.forTesting.workspaceFoldersChanged();
+        // Keys taken while keys were lower-cased would sit beside the real-case ones if the
+        // fixture root is itself all lower-case, since they are then still under it. With no
+        // folder open every key goes, and goes at once, so the folders can be put back before
+        // anything is awaited; the rescan then starts from nothing.
+        index.forTesting.workspaceFolders = () => [];
+        const rescanned = index.forTesting.workspaceFoldersChanged();
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await rescanned;
     });
 
     test("...rereads a pending key through the URI it came from, not one rebuilt from the key", async function () {
@@ -636,6 +642,141 @@ suite("Kustomize patch index, paths whose case matters", () => {
 
         assert.strictEqual(true, index.isKustomizePatch(patch),
             'the scan reread the key through a lower-cased path and discarded a valid kustomization');
+    });
+
+});
+
+// An event that lands while a scan is walking. The walk may already be past the place the
+// event is about, so its result cannot be relied on to include it: another scan has to
+// follow, and whoever is waiting for the index has to wait for that one too.
+suite("Kustomize patch index, an event during a walk", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+
+    teardown(async () => {
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        await index.forTesting.rescan();
+    });
+
+    // A kustomization that is wherever `at` says it is, and nowhere else.
+    function movableKustomization(directory: string) {
+        const file = { at: fixtureUri(directory, 'kustomization.yaml') };
+        const isOurs = (uri: vscode.Uri) => path.basename(path.dirname(uri.fsPath)).startsWith('moving-');
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (!isOurs(uri)) {
+                return originalReadFile(uri);
+            }
+            if (uri.fsPath !== file.at.fsPath) {
+                throw vscode.FileSystemError.FileNotFound(uri);
+            }
+            return Buffer.from('patches:\n  - path: patch.yaml\n');
+        };
+        return file;
+    }
+
+    function initialiseAgain() {
+        const context = { subscriptions: [] as vscode.Disposable[] };
+        const done = index.initialise(context as unknown as vscode.ExtensionContext);
+        // The emitter is the module's own and outlives this call, so it is left alone.
+        const dispose = () => context.subscriptions
+            .filter((d) => !(d instanceof vscode.EventEmitter))
+            .forEach((d) => d.dispose());
+        return { done, dispose };
+    }
+
+    test("...initialise waits for a scan queued while its own was walking", async function () {
+        this.timeout(20000);
+
+        const added = movableKustomization('moving-added').at;
+        let walks = 0;
+        let releaseFirst: () => void;
+        const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            const walk = ++walks;
+            const all = await originalFindFiles(glob);
+            if (walk === 1) {
+                await firstHeld;
+                return all;  // walked before the folder was added
+            }
+            // Slow enough that an initialise() that does not wait is done well before it.
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            return [...all, added];
+        };
+
+        const initialising = initialiseAgain();
+        const changed = index.forTesting.workspaceFoldersChanged();
+        try {
+            releaseFirst!();
+            await initialising.done;
+            assert.strictEqual(true, index.isKustomizePatch(fixtureUri('moving-added', 'patch.yaml')),
+                'initialise finished before the scan queued during it');
+        } finally {
+            await changed;
+            initialising.dispose();
+        }
+    });
+
+    test("...initialise does not fail because a scan queued during it did", async function () {
+        this.timeout(20000);
+
+        let walks = 0;
+        index.forTesting.findFiles = async (glob: string) => {
+            if (++walks > 1) {
+                throw new Error('walk failed');
+            }
+            return originalFindFiles(glob);
+        };
+
+        const initialising = initialiseAgain();
+        const changed = index.forTesting.workspaceFoldersChanged().catch(() => undefined);
+        try {
+            await initialising.done;
+            await changed;
+            assert.strictEqual(2, walks, 'expected the queued scan to have run');
+        } finally {
+            initialising.dispose();
+        }
+    });
+
+    test("...finds a folder renamed again while the first rename's scan is walking", async function () {
+        this.timeout(20000);
+
+        const file = movableKustomization('moving-a');
+        await index.forTesting.reindexOne(file.at);
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('moving-a', 'patch.yaml')),
+            'expected the kustomization to be indexed before the renames');
+
+        let walks = 0;
+        let releaseFirst: () => void;
+        const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            const walk = ++walks;
+            const seen = file.at;  // where the file is as this walk passes
+            const all = await originalFindFiles(glob);
+            if (walk === 1) {
+                await firstHeld;
+            }
+            return [...all, seen];
+        };
+
+        file.at = fixtureUri('moving-b', 'kustomization.yaml');
+        const first = index.forTesting.filesRenamed([{ oldUri: fixtureUri('moving-a') }]);
+
+        // The first rename took the only key out, and the walk has not returned the new one,
+        // so nothing in play is under the folder this one moves.
+        file.at = fixtureUri('moving-c', 'kustomization.yaml');
+        const second = index.forTesting.filesRenamed([{ oldUri: fixtureUri('moving-b') }]);
+
+        releaseFirst!();
+        await first;
+        await second;
+
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('moving-c', 'patch.yaml')),
+            'a rename during a walk left the final location unindexed');
+        assert.strictEqual(false, index.isKustomizePatch(fixtureUri('moving-b', 'patch.yaml')),
+            'the intermediate location stayed indexed');
     });
 
 });
