@@ -155,6 +155,11 @@ suite('ESLint command guardrails', () => {
                 'const load = require; load("node:child_process");',
                 'const load = require.bind(null); load("child_process");',
                 'function capture() { return require; }',
+                'process.getBuiltinModule("child_process").exec(command);',
+                'process["getBuiltinModule"]("node:child_process").exec(command);',
+                'const method = "getBuiltinModule"; process[method](name);',
+                'const { getBuiltinModule: load } = process; load("child_process");',
+                'const load = process.getBuiltinModule; load("child_process");',
             ]) {
                 const [result] = await eslint.lintText(source, { filePath: path.join(workspaceRoot, `src/shell.${extension}`) });
                 assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/no-command-member-bypass'), `${source}: ${JSON.stringify(result.messages)}`);
@@ -190,6 +195,7 @@ suite('ESLint command guardrails', () => {
         for (const extension of ['ts', 'js']) {
             for (const source of [
                 'import { createRequire } from "node:module";',
+                'import { getBuiltinModule as load } from "node:process";',
                 'import * as modules from "module";',
                 'const modules = require("node:module");',
                 'import("node:module");',

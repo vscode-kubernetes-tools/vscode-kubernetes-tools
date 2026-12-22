@@ -25,7 +25,7 @@ const commandGuardrails = {
                     if (name === "sendText") {
                         context.report({ node, messageId: "terminal" });
                     }
-                    if (["require", "createRequire", "mainModule"].includes(name)) {
+                    if (["require", "createRequire", "mainModule", "getBuiltinModule"].includes(name)) {
                         context.report({ node, messageId: "require" });
                     }
                 };
@@ -77,6 +77,11 @@ const commandGuardrails = {
                 };
                 return {
                     ImportDeclaration(node) {
+                        if (["process", "node:process"].includes(node.source.value) && node.specifiers.some((specifier) =>
+                            specifier.type === "ImportSpecifier" && (specifier.imported.name || specifier.imported.value) === "getBuiltinModule"
+                        )) {
+                            context.report({ node, messageId: "loader" });
+                        }
                         check(node, node.source.value, node.importKind === "type" || (node.specifiers.length > 0 && node.specifiers.every((specifier) => specifier.importKind === "type")));
                     },
                     ExportNamedDeclaration(node) { check(node, node.source?.value); },

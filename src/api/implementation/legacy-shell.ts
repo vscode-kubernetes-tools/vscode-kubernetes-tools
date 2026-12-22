@@ -171,7 +171,9 @@ function legacyShellInvocation(prefix: readonly string[], command: string, envir
     }
     let commandPrefix = prefix;
     let usesArgv0Launcher = false;
-    if (argv0 && argv0 !== prefix[0]) {
+    // The argv0 shim is POSIX-only. Wrapping it in another cmd.exe on Windows
+    // parses caller text twice, turning escaped metacharacters into operators.
+    if (process.platform !== 'win32' && argv0 && argv0 !== prefix[0]) {
         if (CONTROL_CHARACTERS.test(argv0)) {
             throw new Error('Legacy command launcher is invalid.');
         }
@@ -205,14 +207,11 @@ function legacyShellInvocation(prefix: readonly string[], command: string, envir
         throw new Error('Unable to find the Windows system command interpreter.');
     }
     const env = { ...environment };
-    let renderedPrefix = commandPrefix.map((value, index) => {
+    const renderedPrefix = commandPrefix.map((value, index) => {
         const key = `VSCODE_KUBERNETES_V1_ARG_${index}`;
         env[key] = value;
         return `"%${key}%"`;
     }).join(' ');
-    if (usesArgv0Launcher) {
-        renderedPrefix = `"${path.win32.join(systemRoot, 'System32', 'cmd.exe')}" /d /v:off /s /c set "ELECTRON_RUN_AS_NODE=1"^&^& ${renderedPrefix}`;
-    }
     return {
         executable: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
         args: ['/d', '/v:off', '/s', '/c', `"${renderedPrefix} ${command}"`],

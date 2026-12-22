@@ -55,7 +55,10 @@ suite('Helm v1 compatibility', () => {
         assert.deepStrictEqual(result, { code: 0, stdout: '2\n4\n', stderr: '' });
     });
 
-    test('preserves a validated launcher alias as argv0', async () => {
+    test('preserves a validated launcher alias as argv0 on POSIX', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
         const result = await executeLegacyShellCommand([process.execPath, '-p', 'process.argv0'], '', {
             argv0: 'validated-helm-alias',
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
@@ -80,6 +83,19 @@ suite('Helm v1 compatibility', () => {
 
         assert.strictEqual(result.code, 0);
         assert.deepStrictEqual(result.stdout.trim().split(/\r?\n/), ['unset', 'unset']);
+    });
+
+    test('parses escaped caller arguments only once for a Windows alias', async function () {
+        if (process.platform !== 'win32') {
+            this.skip();
+        }
+        const result = await executeLegacyShellCommand(
+            [process.execPath, '-p', 'JSON.stringify(process.argv.slice(1))'],
+            '-- --set url=a^&b pipe=a^|b redir=a^>b caret=a^^b',
+            { argv0: 'validated-helm-alias', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
+        );
+        assert.strictEqual(result.code, 0, result.stderr);
+        assert.deepStrictEqual(JSON.parse(result.stdout), ['--set', 'url=a&b', 'pipe=a|b', 'redir=a>b', 'caret=a^b']);
     });
 
     test('preserves guest-shell interpretation for WSL command strings', async function () {
@@ -164,6 +180,7 @@ suite('Helm v1 compatibility', () => {
         try {
             const resultPromise = executeLegacyShellCommand(['C:\\Program Files\\Helm\\helm.exe'], 'version && echo ok', {
                 env: { SystemRoot: 'C:\\Windows' },
+                argv0: 'C:\\Tools\\helm-alias.exe',
             });
             child.emit('close', 0);
 
