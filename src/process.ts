@@ -28,15 +28,83 @@ export function renderArgsForDisplay(args: readonly string[]): string {
     return args.map((arg) => JSON.stringify(arg)).join(' ');
 }
 
-export function spawnCommand(invocation: CommandInvocation): ChildProcess {
+const ownedGroups = new WeakMap<ChildProcess, number>();
+const terminations = new WeakMap<ChildProcess, Promise<void>>();
+
+export function spawnCommand(invocation: CommandInvocation, ownProcessGroup = false): ChildProcess {
     const options: SpawnOptions = {
         argv0: invocation.argv0,
         cwd: invocation.cwd,
         env: invocation.env,
         shell: false,
         windowsHide: true,
+        ...(ownProcessGroup && process.platform !== 'win32' ? { detached: true } : {}),
     };
-    return spawn(invocation.executable, [...invocation.args], options);
+    const child = spawn(invocation.executable, [...invocation.args], options);
+    if (options.detached && child.pid) {
+        ownedGroups.set(child, child.pid);
+    }
+    return child;
+}
+
+// Only signal negative PIDs for groups created above. A leader's exit or pipe
+// closure does not mean its credential helpers have exited too.
+export function terminateProcessTree(child: ChildProcess): Promise<void> {
+    const existing = terminations.get(child);
+    if (existing) {
+        return existing;
+    }
+    const group = ownedGroups.get(child);
+    const termination = group ? terminateGroup(group) : terminateChild(child);
+    terminations.set(child, termination);
+    return termination;
+}
+
+async function terminateGroup(group: number): Promise<void> {
+    const signal = (name: NodeJS.Signals | 0): boolean => {
+        try {
+            process.kill(-group, name);
+            return true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+                return false;
+            }
+            throw error;
+        }
+    };
+    if (!signal('SIGTERM')) {
+        return; // Do not arm a later negative-PID kill after the group is gone.
+    }
+    const deadline = Date.now() + 2000;
+    while (signal(0)) {
+        if (Date.now() >= deadline) {
+            signal('SIGKILL');
+            return;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    }
+}
+
+async function terminateChild(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+    }
+    await new Promise<void>((resolve) => {
+        const complete = () => {
+            clearTimeout(timer);
+            child.off('close', complete);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+                child.kill('SIGKILL');
+            }
+            complete();
+        }, 2000);
+        timer.unref();
+        child.once('close', complete);
+        child.kill();
+    });
 }
 
 export function executeCommandSync(invocation: SyncCommandInvocation): ProcessResult {

@@ -6,7 +6,7 @@ import { Shell } from './shell';
 import { getEnableSnapFlag, getToolPath, getUseWsl } from './components/config/config';
 import { Errorable } from './errorable';
 import { monitorForAuthPrompt } from './shell';
-import { CommandInvocation, executeCommand, executeCommandPiped, renderArgsForDisplay, snapPipeInvocation, spawnCommand } from './process';
+import { CommandInvocation, executeCommand, executeCommandPiped, renderArgsForDisplay, snapPipeInvocation, spawnCommand, terminateProcessTree } from './process';
 import { execPath, findBinaryPath, isWindowsCommandScript, wslBinaryPathExists } from './binutil';
 import { getWindowsSystemExecutable } from './wsl';
 
@@ -292,7 +292,7 @@ export interface RunningProcess {
     terminate(): void;
 }
 
-export async function invokeBackgroundArgs(context: Context, args: readonly string[], signal?: AbortSignal, onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult> {
+export async function invokeBackgroundArgs(context: Context, args: readonly string[], signal?: AbortSignal, onAuthPrompt?: () => void, ownProcessGroup = false): Promise<ArgsBackgroundExecResult> {
     const command = renderArgsForDisplay(args);
     try {
         if (signal?.aborted) {
@@ -310,7 +310,7 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
             if (resolution.revision !== context.binaryRevision) {
                 continue;
             }
-            childProcess = spawnCommand(resolution.invocation);
+            childProcess = ownProcessGroup ? spawnCommand(resolution.invocation, true) : spawnCommand(resolution.invocation);
             break;
         }
         monitorForAuthPrompt(childProcess, onAuthPrompt);
@@ -327,17 +327,25 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
             const cancel = () => {
                 aborted = true;
                 if (spawned && childProcess.pid && childProcess.pid > 0) {
-                    childProcess.kill();
+                    if (ownProcessGroup) {
+                        void terminateProcessTree(childProcess).then(() => {
+                            finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: 'Command cancelled.' });
+                        }, (error) => {
+                            finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: String(error) });
+                        });
+                    } else {
+                        childProcess.kill();
+                    }
                 }
             };
             signal?.addEventListener('abort', cancel, { once: true });
             childProcess.once('error', (error: Error) => {
-                if (!aborted) {
+                if (!aborted || (ownProcessGroup && !spawned)) {
                     finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: error.message });
                 }
             });
             childProcess.once('close', () => {
-                if (aborted) {
+                if (aborted && !ownProcessGroup) {
                     finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: 'Command cancelled.' });
                 }
             });

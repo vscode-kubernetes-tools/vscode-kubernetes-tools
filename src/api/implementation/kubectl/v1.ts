@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { KubectlV1 } from "../../contract/kubectl/v1";
 import { Kubectl } from "../../../kubectl";
 import type { ChildProcess } from '../../../process';
+import { terminateProcessTree } from '../../../process';
 import { PortForwardStatusBarManager } from '../../../components/kubectl/port-forward-ui';
 import { executeLegacyShellCommand } from '../legacy-shell';
 import { monitorForAuthPrompt } from '../../../shell';
@@ -45,7 +46,7 @@ class KubectlV1Impl implements KubectlV1 {
         }
         const nsarg = podNamespace ? ['--namespace', podNamespace] : [];
         const cmd = ['port-forward', podName, `${localPort}:${remotePort}`, ...nsarg];
-        const result = await this.kubectl.spawnCommandArgs(cmd);
+        const result = await this.kubectl.spawnCommandArgs(cmd, undefined, true);
         if (result.resultKind !== 'exec-child-process-started') {
             void this.kubectl.reportFailure(result, { whatFailed: 'Failed to start port forwarding' }).catch((reportingError) => {
                 console.error(`Unable to report kubectl v1 port-forward failure: ${String(reportingError)}`);
@@ -61,13 +62,15 @@ class KubectlV1Impl implements KubectlV1 {
         }, async (_progress, cancellation) => {
             const port = await waitForForwarding(pfProcess, localPort, remotePort, cancellation);
             if (port === undefined) {
-                await terminateChild(pfProcess);
+                await terminateProcessTree(pfProcess);
             }
             return port;
         });
 
         if (boundPort !== undefined) {
-            const onTerminate: (() => (void | boolean))[] = [ () => pfProcess.kill() ];
+            const onTerminate: (() => void)[] = [ () => {
+                void terminateProcessTree(pfProcess).catch((error) => console.error(`Unable to stop port forwarding: ${String(error)}`));
+            } ];
             const terminator = { dispose: () => { for (const action of onTerminate) { action(); } } };
             if (options && options.showInUI && options.showInUI.location === 'status-bar') {
                 const session = {
@@ -143,32 +146,5 @@ function waitForForwarding(process: ChildProcess, localPort: number, remotePort:
         process.once('close', onClose);
         process.once('error', onError);
         const cancelListener = cancellation.onCancellationRequested(() => finish(undefined));
-    });
-}
-
-async function terminateChild(process: ChildProcess): Promise<void> {
-    if (process.exitCode !== null || process.signalCode !== null) {
-        return;
-    }
-    await new Promise<void>((resolve) => {
-        let settled = false;
-        const complete = () => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            clearTimeout(timer);
-            process.off('close', complete);
-            resolve();
-        };
-        process.once('close', complete);
-        const timer = setTimeout(() => {
-            if (process.exitCode === null && process.signalCode === null) {
-                process.kill('SIGKILL');
-            }
-            complete();
-        }, 2000);
-        timer.unref();
-        process.kill();
     });
 }

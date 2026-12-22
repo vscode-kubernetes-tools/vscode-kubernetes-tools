@@ -1,7 +1,33 @@
 import * as assert from 'assert';
-import { executeCommand, executeCommandPiped, snapPipeInvocation, spawnCommand } from '../../src/process';
+import { executeCommand, executeCommandPiped, snapPipeInvocation, spawnCommand, terminateProcessTree } from '../../src/process';
+import * as sinon from 'sinon';
+import childProcesses = require('child_process');
+import { EventEmitter } from 'events';
 
 suite('Process security', () => {
+    test('only signals owned groups and stops escalation once the group is gone', async () => {
+        const sandbox = sinon.createSandbox();
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: 0, signalCode: null, kill: sandbox.stub() });
+        sandbox.stub(process, 'platform').value('linux');
+        const spawn = sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
+        const kill = sandbox.stub(process, 'kill').throws(Object.assign(new Error('gone'), { code: 'ESRCH' }));
+        try {
+            spawnCommand({ executable: '/bin/true', args: [] }, true);
+            assert.strictEqual(spawn.firstCall.args[2]?.detached, true);
+            await terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+            await clock.tickAsync(5000);
+            await terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+            sinon.assert.calledOnceWithExactly(kill, -424242, 'SIGTERM');
+            sinon.assert.notCalled(child.kill);
+            const unowned = Object.assign(new EventEmitter(), { pid: 12345, exitCode: 0, signalCode: null, kill: sandbox.stub() });
+            await terminateProcessTree(unowned as unknown as childProcesses.ChildProcess);
+            sinon.assert.calledOnce(kill);
+        } finally {
+            sandbox.restore();
+        }
+    });
+
     test('passes hostile values as exact arguments without a shell', async () => {
         const values = [
             'plain value',

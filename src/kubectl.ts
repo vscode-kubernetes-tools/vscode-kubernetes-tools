@@ -1,5 +1,6 @@
 import { Terminal, Disposable, ThemeIcon } from 'vscode';
 import type { ChildProcess } from "./process";
+import { terminateProcessTree } from './process';
 import { Host, host, LongRunningUIOptions, ProcessTerminalExecution, ProcessTerminalOptions } from './host';
 import { FS } from './fs';
 import { Shell } from './shell';
@@ -25,7 +26,7 @@ export interface Kubectl {
     // silent (unless you explicitly ask it to be shouty)
     ensurePresent(options: EnsurePresentOptions): Promise<boolean>;
     invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult>;
-    spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult>;
+    spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup?: boolean): Promise<ArgsBackgroundExecResult>;
 
     // transiently shouty
     invokeCommandArgsWithFeedback(args: readonly string[], uiOptions: string | LongRunningUIOptions): Promise<ExecResult>;
@@ -228,12 +229,14 @@ class KubectlImpl implements Kubectl {
         return await invokeForResultArgs(this.context, args, stdin);
     }
 
-    async spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void): Promise<ArgsBackgroundExecResult> {
-        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal, onAuthPrompt);
+    async spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup = false): Promise<ArgsBackgroundExecResult> {
+        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal, onAuthPrompt, ownProcessGroup);
         if (result.resultKind === 'exec-child-process-started') {
             const child = result.childProcess;
             if (this.backgroundCancellation.signal.aborted) {
-                if (child.exitCode === null && child.signalCode === null) {
+                if (ownProcessGroup) {
+                    await terminateProcessTree(child);
+                } else if (child.exitCode === null && child.signalCode === null) {
                     const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
                     child.kill();
                     await closed;
@@ -241,6 +244,14 @@ class KubectlImpl implements Kubectl {
                 return { resultKind: 'exec-failed', execProgram: result.execProgram, command: result.command, error: 'Command cancelled.' };
             }
             this.childProcesses.push(child);
+            if (ownProcessGroup) {
+                const cleanup = () => {
+                    void terminateProcessTree(child).catch((error) => console.error(`Unable to terminate kubectl process group: ${String(error)}`));
+                };
+                this.backgroundCancellation.signal.addEventListener('abort', cleanup, { once: true });
+                child.once('exit', cleanup);
+                child.once('close', () => this.backgroundCancellation.signal.removeEventListener('abort', cleanup));
+            }
             child.once('close', () => {
                 this.childProcesses = this.childProcesses.filter((process) => process !== child);
             });

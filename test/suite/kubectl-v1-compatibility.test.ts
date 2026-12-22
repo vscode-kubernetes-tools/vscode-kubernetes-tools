@@ -10,6 +10,10 @@ import { PortForwardStatusBarManager } from '../../src/components/kubectl/port-f
 import { monitorForAuthPrompt } from '../../src/shell';
 import type { ChildProcess } from '../../src/process';
 import { kubeChannel } from '../../src/kubeChannel';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { spawnCommand, terminateProcessTree } from '../../src/process';
 
 suite('Kubectl v1 compatibility', () => {
     let sandbox: sinon.SinonSandbox;
@@ -108,7 +112,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('0.1:9000 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a']);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a'], undefined, true);
     });
 
     test('recognizes readiness before truncating a large output chunk', async () => {
@@ -151,7 +155,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80']);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80'], undefined, true);
     });
 
     test('preserves local port zero for automatic allocation', async () => {
@@ -162,7 +166,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('Forwarding from 127.0.0.1:49152 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '0:80', '--namespace', 'default']);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '0:80', '--namespace', 'default'], undefined, true);
     });
 
     test('allows silent browser authentication to finish after the old startup deadline', async () => {
@@ -295,6 +299,55 @@ suite('Kubectl v1 compatibility', () => {
         assert.strictEqual(await result, undefined);
         assert.deepStrictEqual(child.kill.getCalls().map((call) => call.args), [[], ['SIGKILL']]);
     });
+
+    for (const leaderExitsFirst of [false, true]) {
+        test(`terminates a resistant credential helper ${leaderExitsFirst ? 'after its parent exits' : 'on port-forward cancellation'}`, async function () {
+            if (process.platform === 'win32') {
+                this.skip();
+            }
+            this.timeout(15000);
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'port-forward-tree-'));
+            const marker = path.join(directory, 'helper.pid');
+            let child: ChildProcess | undefined;
+            let helperPid: number | undefined;
+            const spawnCommandArgs = sandbox.stub().callsFake(async (_args, _onAuthPrompt, owned) => {
+                assert.strictEqual(owned, true);
+                child = spawnCommand({
+                    executable: process.execPath,
+                    args: [require.resolve('./fixtures/port-forward-process-tree'), marker, leaderExitsFirst ? 'exit' : 'wait'],
+                    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+                }, owned);
+                await new Promise<void>((resolve, reject) => { child!.once('spawn', resolve); child!.once('error', reject); });
+                return { resultKind: 'exec-child-process-started', childProcess: child };
+            });
+            const api = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+            const result = api.portForward('api-0', 'default', 9000, 80);
+            try {
+                const deadline = Date.now() + 5000;
+                while (!fs.existsSync(marker) || (leaderExitsFirst && child?.exitCode === null)) {
+                    assert.ok(Date.now() < deadline, 'helper did not become ready');
+                    await new Promise((resolve) => setTimeout(resolve, 20));
+                }
+                helperPid = Number(fs.readFileSync(marker, 'utf8'));
+                assert.ok(Number.isSafeInteger(helperPid) && helperPid > 0);
+                process.kill(helperPid, 0);
+                const closed = new Promise<void>((resolve) => child!.once('close', () => resolve()));
+                cancellation.cancel();
+                assert.strictEqual(await result, undefined);
+                await closed; // The surviving helper inherited stdout/stderr.
+                // Repeated disposal must not send another signal to a recycled group ID.
+                await terminateProcessTree(child!);
+            } finally {
+                if (child) {
+                    await terminateProcessTree(child);
+                }
+                if (helperPid) {
+                    try { process.kill(helperPid, 'SIGKILL'); } catch { /* already gone */ }
+                }
+                fs.rmSync(directory, { recursive: true, force: true });
+            }
+        });
+    }
 });
 
 function childProcess() {
