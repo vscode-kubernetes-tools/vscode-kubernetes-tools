@@ -91,8 +91,8 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
     private readonly customisers = Array.of<ExplorerUICustomizer<ClusterExplorerNode>>();
     private refreshTimer: NodeJS.Timeout | undefined;
     private readonly refreshQueue = new Set<string>();
-    private readonly watches = new Map<string, { node: ClusterExplorerNode; manual: boolean }>();
-    private readonly stoppedWatches = new Set<string>();
+    private readonly watches = new Map<string, { node: ClusterExplorerNode }>();
+    private readonly watchOverrides = new Map<string, 'manual' | 'stopped'>();
 
     constructor(private readonly kubectl: Kubectl, private readonly host: Host) {
         host.onDidChangeConfiguration((change) => {
@@ -123,7 +123,7 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
         WatchManager.instance().clear();
         this.refresh();
         for (const [id, watch] of this.watches) {
-            this.startWatch(id, watch.node, watch.manual);
+            this.startWatch(id, watch.node);
         }
     }
 
@@ -173,12 +173,12 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             console.log('Failed getting id for watch.');
             return;
         }
-        this.stoppedWatches.delete(id);
-        await this.startWatch(id, node, true);
+        this.watchOverrides.set(id, 'manual');
+        await this.startWatch(id, node);
     }
 
-    private async startWatch(id: string, node: ClusterExplorerNode, manual: boolean): Promise<void> {
-        const watch = { node, manual };
+    private async startWatch(id: string, node: ClusterExplorerNode): Promise<void> {
+        const watch = { node };
         this.watches.set(id, watch);
         WatchManager.instance().removeWatch(id);
         const hasAccess = clusterAccess.captureAccess();
@@ -186,7 +186,7 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
         if (!isAllowed()) {
             return;
         }
-        if (!manual) {
+        if (this.watchOverrides.get(id) !== 'manual') {
             const { label } = await node.getTreeItem();
             if (!isAllowed() || !label || !getResourcesToBeWatched().includes(treeItemLabel(label))) {
                 return;
@@ -216,7 +216,7 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
     stopWatching(node: ClusterExplorerNode): void {
         const id = this.getIdForWatch(node);
         if (id) {
-            this.stoppedWatches.add(id);
+            this.watchOverrides.set(id, 'stopped');
             this.collapse(node);
         }
     }
@@ -224,7 +224,7 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
     clearWatches(): void {
         clearTimeout(this.refreshTimer);
         this.refreshQueue.clear();
-        this.stoppedWatches.clear();
+        this.watchOverrides.clear();
         this.watches.clear();
         WatchManager.instance().clear();
     }
@@ -303,10 +303,10 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
 
     private expand(node: ClusterExplorerNode) {
         const watchId = this.getIdForWatch(node);
-        if (!watchId || this.stoppedWatches.has(watchId) || this.watches.get(watchId)?.manual) {
+        if (!watchId || this.watchOverrides.get(watchId) === 'stopped' || this.watches.get(watchId)?.node === node) {
             return;
         }
-        this.startWatch(watchId, node, false);
+        this.startWatch(watchId, node);
     }
 
     private collapse(node: ClusterExplorerNode) {

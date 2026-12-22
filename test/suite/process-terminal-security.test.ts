@@ -69,9 +69,9 @@ suite('Process output terminal security', () => {
                 sentinel: '${env:UNCHANGED}',
                 stdin: true, stdout: true, stderr: true,
             });
+            assert.strictEqual(await execution.completed, 0);
             assert.ok(vscode.window.terminals.includes(terminal));
             execution.terminate();
-            await execution.completed;
             execution = undefined;
             terminal = undefined;
         } finally {
@@ -352,6 +352,7 @@ suite('Process output terminal security', () => {
         try {
             const result = await executeTerminalRunner(launch);
             assert.strictEqual(result.code, 7);
+            assert.strictEqual(await launch.completed, 7);
         } finally {
             launch.dispose();
         }

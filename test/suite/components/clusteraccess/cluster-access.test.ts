@@ -324,6 +324,35 @@ suite('On-demand cluster connection: Clusters view', () => {
         view.dispose();
     });
 
+    test('pauses a manual watch on collapse and remembers it until reset', async () => {
+        sandbox.stub(clusterAccess, 'isAllowed').returns(true);
+        sandbox.stub(config, 'getResourcesToBeWatched').returns([]);
+        sandbox.stub(kubectlUtils, 'currentNamespace').resolves('default');
+        sandbox.stub(kubeconfig, 'loadKubeconfig').resolves();
+        const folder = ResourceFolderNode.create(allKinds.pod);
+        sandbox.stub(folder, 'apiURI').resolves('/api/v1/pods');
+        const watch = sandbox.stub(Watch.prototype, 'watch').callsFake(async () => new AbortController());
+        const tree = explorer.create({} as Kubectl, { onDidChangeConfiguration: sandbox.stub() } as unknown as Host);
+        const view = tree.initialize();
+        try {
+            await tree.watch(folder);
+            collapse.fire({ element: folder });
+            assert.ok((await watch.firstCall.returnValue).signal.aborted);
+            allow.fire();
+            await settled();
+            sinon.assert.calledOnce(watch);
+            expansion.fire({ element: folder });
+            await settled();
+            sinon.assert.calledTwice(watch);
+            tree.clearWatches();
+            expansion.fire({ element: folder });
+            await settled();
+            sinon.assert.calledTwice(watch);
+        } finally {
+            view.dispose();
+        }
+    });
+
     for (const mode of ['manual', 'automatic']) {
         test(`moves a ${mode} watch to the new namespace and respects Stop Watching`, async () => {
             const allowed = sandbox.stub(clusterAccess, 'isAllowed').returns(true);
