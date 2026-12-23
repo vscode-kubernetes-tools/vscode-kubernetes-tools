@@ -3,18 +3,26 @@ import { fs } from '../../fs';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
 import * as nativeFs from 'fs';
-import { execWslSync } from '../../wsl';
+import { execWsl, execWslSync } from '../../wsl';
 import { refreshExplorer } from '../clusterprovider/common/explorer';
-import { getActiveKubeconfig, getUseWsl } from '../config/config';
+import { getActiveKubeconfig, getUseWsl, suppressKubeconfigNotFound } from '../config/config';
 import { mkdirp } from 'mkdirp';
 
 interface Named {
-    readonly name: string;
+    name: string;
+}
+
+interface ContextEntry extends Named {
+    context?: {
+        cluster?: string;
+        user?: string;
+        namespace?: string;
+    };
 }
 
 interface Config {
     clusters?: Named[];
-    contexts?: Named[];
+    contexts?: ContextEntry[];
     users?: Named[];
     "current-context"?: string;
 }
@@ -34,6 +42,61 @@ export type KubeconfigPath = HostKubeconfigPath | WSLKubeconfigPath;
 export function getKubeconfigFiles(kubeconfigPath: KubeconfigPath): string[] {
     const files = kubeconfigPath.pathType === 'host' ? kubeconfigPath.hostPath : kubeconfigPath.wslPath;
     return files.split(kubeconfigPath.pathType === 'host' ? path.delimiter : ':').filter((file) => file.length > 0);
+}
+
+export async function hasExistingKubeconfigFile(kubeconfigPath: KubeconfigPath): Promise<boolean> {
+    for (const file of getKubeconfigFiles(kubeconfigPath)) {
+        if (kubeconfigPath.pathType === 'host') {
+            if (await fs.existsAsync(file)) {
+                return true;
+            }
+            continue;
+        }
+        const result = await execWsl(['test', '-e', file]);
+        if (result.code === 0) {
+            return true;
+        }
+        if (result.code !== 1) {
+            throw new Error(`Unable to check kubeconfig in WSL (exit ${result.code}): ${result.stderr.trim()}`);
+        }
+    }
+    return false;
+}
+
+function kubeconfigSettings(): string {
+    return JSON.stringify([getUseWsl(), getActiveKubeconfig()]);
+}
+
+// Calls the listener when a settings change selects a different kubeconfig.
+export function onDidChangeKubeconfigSettings(listener: () => void): vscode.Disposable {
+    let current = kubeconfigSettings();
+    return vscode.workspace.onDidChangeConfiguration(() => {
+        const next = kubeconfigSettings();
+        if (next !== current) {
+            current = next;
+            listener();
+        }
+    });
+}
+
+export async function warnIfKubeconfigMissing(onAddKubeconfig: () => Promise<void>): Promise<void> {
+    if (suppressKubeconfigNotFound()) {
+        return;
+    }
+    const settings = kubeconfigSettings();
+    const isCurrent = () => settings === kubeconfigSettings();
+    const kc = getKubeconfigPath();
+    if (await hasExistingKubeconfigFile(kc) || !isCurrent()) {
+        return;
+    }
+    const choice = await vscode.window.showWarningMessage(
+        `Kubeconfig not found at: ${kc.pathType === 'host' ? kc.hostPath : kc.wslPath}. Add a new one?`,
+        'Add',
+        'Cancel'
+    );
+    if (choice === 'Add' && isCurrent()) {
+        await onAddKubeconfig();
+    }
 }
 
 export async function loadKubeconfig(): Promise<any> {
@@ -124,43 +187,52 @@ export async function mergeToKubeconfig(newConfigText: string): Promise<void> {
         return;
     }
 
-    // For multi-path KUBECONFIG, use the first path (where new config should be merged)
-    const kcfile = kubeconfigPath.hostPath.split(path.delimiter)[0];
+    const files = getKubeconfigFiles(kubeconfigPath);
+    const kcfile = files[0];
+    if (!kcfile) {
+        vscode.window.showErrorMessage("No kubeconfig path specified.");
+        return;
+    }
     const kcfileExists = await fs.existsAsync(kcfile);
 
-    const kubeconfigText = kcfileExists ? await fs.readTextFile(kcfile) : '';
-    const kubeconfig = (yaml.load(kubeconfigText) || {}) as Config;
+    // Names in later files count as existing because the primary file shadows them.
+    const readFiles = () => Promise.all(files.map(async (file) => await fs.existsAsync(file) ? await fs.readTextFile(file) : ''));
+    const contents = await readFiles();
+    const configs = contents.map((text) => yaml.load(text) || {}) as Config[];
+    const kubeconfig = configs[0];
     const newConfig = yaml.load(newConfigText) as Config;
 
-    // null checks
-    if (!kubeconfig || !newConfig) {
+    if (configs.some((config) => typeof config !== 'object') || !newConfig || typeof newConfig !== 'object') {
         vscode.window.showErrorMessage("Error fetching kubeconfig.");
         return;
     }
 
-    // Check for duplicate cluster / user / context names
-    const newCluster = newConfig.clusters?.[0];
-    const newUser = newConfig.users?.[0];
-    const newContext = newConfig.contexts?.[0];
+    const newClusters = newConfig.clusters || [];
+    const newUsers = newConfig.users || [];
+    const newContexts = newConfig.contexts || [];
 
-    const clusterExists = newCluster && kubeconfig.clusters?.some((c) => c.name === newCluster.name);
-    const userExists = newUser && kubeconfig.users?.some((u) => u.name === newUser.name);
-    const contextExists = newContext && kubeconfig.contexts?.some((c) => c.name === newContext.name);
+    const newCurrentContext = newContexts.find((c) => c.name === newConfig['current-context']) ?? newContexts[0];
 
-    const hasDuplicates = clusterExists || userExists || contextExists;
+    const existingNames = (field: 'clusters' | 'users' | 'contexts') =>
+        new Set(configs.flatMap((config) => (config[field] || []).map((entry) => entry.name)));
+    const existingClusterNames = existingNames('clusters');
+    const existingUserNames = existingNames('users');
+    const existingContextNames = existingNames('contexts');
+
+    const duplicateClusters = newClusters.filter((c) => existingClusterNames.has(c.name));
+    const duplicateUsers = newUsers.filter((u) => existingUserNames.has(u.name));
+    const duplicateContexts = newContexts.filter((c) => existingContextNames.has(c.name));
+
+    const duplicateNames = [
+        ...duplicateClusters.map((c) => `cluster '${c.name}'`),
+        ...duplicateUsers.map((u) => `user '${u.name}'`),
+        ...duplicateContexts.map((c) => `context '${c.name}'`)
+    ];
 
     let renameWithSuffix = false;
-
-    // Prompt user if duplicates are found
-    if (hasDuplicates) {
-        const duplicateNames = [
-            clusterExists ? `cluster '${newCluster?.name}'` : null,
-            userExists ? `user '${newUser?.name}'` : null,
-            contextExists ? `context '${newContext?.name}'` : null
-        ].filter(Boolean).join(', ');
-
+    if (duplicateNames.length) {
         const choice = await vscode.window.showWarningMessage(
-            `${duplicateNames} already exist in kubeconfig. What would you like to do?`,
+            `${duplicateNames.join(', ')} already exist in kubeconfig. What would you like to do?`,
             'Overwrite', 'Keep Both', 'Cancel'
         );
 
@@ -168,65 +240,97 @@ export async function mergeToKubeconfig(newConfigText: string): Promise<void> {
             vscode.window.showInformationMessage('Merge cancelled.');
             return;
         }
+        // Starts over if a file changed while the prompt was open.
+        if ((await readFiles()).some((text, index) => text !== contents[index])) {
+            return mergeToKubeconfig(newConfigText);
+        }
         renameWithSuffix = choice === 'Keep Both';
     }
 
-    // Apply suffix to new entry names if keeping both
-    if (renameWithSuffix && newCluster && newUser && newContext) {
-        // Helper to find next available counter (2, 3, 4, ...)
-        const findNextCounter = (baseName: string) => {
+    if (renameWithSuffix) {
+        const takenClusters = new Set([...existingClusterNames, ...newClusters.map((c) => c.name)]);
+        const takenUsers = new Set([...existingUserNames, ...newUsers.map((u) => u.name)]);
+        const takenContexts = new Set([...existingContextNames, ...newContexts.map((c) => c.name)]);
+
+        type RenameTarget = [Named, Set<string>];
+        const rename = (targets: RenameTarget[], group?: string) => {
+            const prefix = group ? ` (${group})` : '';
             let counter = 2;
-            while (kubeconfig.clusters?.some((c) => c.name === `${baseName} (${counter})`)) {
-                counter++;
+            let suffix = prefix;
+            while (targets.some(([entry, taken]) => taken.has(entry.name + suffix))) {
+                suffix = `${prefix} (${counter++})`;
             }
-            return counter;
+            for (const [entry, taken] of targets) {
+                entry.name += suffix;
+                taken.add(entry.name);
+            }
         };
 
-        let suffix: string;
-        // Extract suffix from AKS user name pattern: clusterUser_resourceGroup_clusterName -> resourceGroup
-        const match = newUser.name.match(/^clusterUser_([^_]+)_/);
-        if (match) {
-            const baseSuffix = match[1];
-            const candidateName = `${newCluster.name} (${baseSuffix})`;
-            // If name with same resource group suffix exists, add a counter
-            suffix = kubeconfig.clusters?.some((c) => c.name === candidateName)
-                ? ` (${baseSuffix}) (${findNextCounter(candidateName)})`
-                : ` (${baseSuffix})`;
-        } else {
-            // Non-AKS: just add counter
-            suffix = ` (${findNextCounter(newCluster.name)})`;
+        const clusterByOriginalName = new Map(newClusters.map((c) => [c.name, c]));
+        const userByOriginalName = new Map(newUsers.map((u) => [u.name, u]));
+        const handled = new Set<Named>();
+
+        for (const entry of newContexts) {
+            const ctx = entry.context;
+            const cluster = ctx?.cluster ? clusterByOriginalName.get(ctx.cluster) : undefined;
+            const user = ctx?.user ? userByOriginalName.get(ctx.user) : undefined;
+            const newCluster = cluster && !handled.has(cluster);
+            const newUser = user && !handled.has(user);
+            if (existingContextNames.has(entry.name) ||
+                (newCluster && existingClusterNames.has(cluster.name)) ||
+                (newUser && existingUserNames.has(user.name))) {
+                const targets: RenameTarget[] = [[entry, takenContexts]];
+                if (newCluster) {
+                    targets.push([cluster, takenClusters]);
+                }
+                if (newUser) {
+                    targets.push([user, takenUsers]);
+                }
+                rename(targets, user?.name.match(/^clusterUser_([^_]+)_/)?.[1]);
+            }
+            if (ctx && cluster) {
+                ctx.cluster = cluster.name;
+                handled.add(cluster);
+            }
+            if (ctx && user) {
+                ctx.user = user.name;
+                handled.add(user);
+            }
         }
 
-        (newCluster as any).name += suffix;
-        (newUser as any).name += suffix;
-        (newContext as any).name += suffix;
-        // Update context references to renamed cluster & user
-        const ctx = (newContext as any).context;
-        if (ctx) {
-            ctx.cluster = newCluster.name;
-            ctx.user = newUser.name;
+        for (const cluster of duplicateClusters) {
+            if (!handled.has(cluster)) {
+                rename([[cluster, takenClusters]]);
+            }
+        }
+
+        for (const user of duplicateUsers) {
+            if (!handled.has(user)) {
+                rename([[user, takenUsers]]);
+            }
         }
     }
 
-    // Merge entries
     const fields = ['clusters', 'users', 'contexts'] as (keyof Omit<Config, "current-context">)[];
     for (const field of fields) {
-        const newEntry = newConfig[field]?.[0];
-        if (!newEntry) {
+        const entries = newConfig[field] || [];
+        if (entries.length === 0) {
             continue;
         }
 
         const arr = kubeconfig[field] ??= [];
-        const existingIndex = arr.findIndex((entry: any) => entry.name === newEntry.name);
-        if (existingIndex >= 0) {
-            arr[existingIndex] = newEntry;
-        } else {
-            arr.push(newEntry);
+        for (const newEntry of entries) {
+            const existingIndex = arr.findIndex((entry) => entry.name === newEntry.name);
+            if (existingIndex >= 0) {
+                arr[existingIndex] = newEntry;
+            } else {
+                arr.push(newEntry);
+            }
         }
     }
 
-    if (!kcfileExists && newContext) {
-        kubeconfig['current-context'] = newContext.name;
+    if (!kcfileExists && newCurrentContext && !configs.some((config) => config['current-context'])) {
+        kubeconfig['current-context'] = newCurrentContext.name;
     }
 
     const merged = yaml.dump(kubeconfig, { lineWidth: 1000000, noArrayIndent: true });

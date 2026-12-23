@@ -8,7 +8,6 @@ import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
 import { fs } from './fs';
-import { execFileSync } from 'child_process';
 
 // External dependencies
 import * as yaml from 'js-yaml';
@@ -69,7 +68,7 @@ import { showWorkspaceFolderPick } from './hostutils';
 import { KubernetesResourceVirtualFileSystemProvider, K8S_RESOURCE_SCHEME, kubefsUri, K8S_RESOURCE_SCHEME_READONLY, KUBECTL_DESCRIBE_AUTHORITY } from './kuberesources.virtualfs';
 import { KubernetesResourceLinkProvider } from './kuberesources.linkprovider';
 import { Container, isKubernetesResource, Pod, KubernetesResource } from './kuberesources.objectmodel';
-import { setActiveKubeconfig, getKnownKubeconfigs, addKnownKubeconfig } from './components/config/config';
+import { setActiveKubeconfig, getKnownKubeconfigs, addKnownKubeconfig, removeKnownKubeconfig, KnownKubeconfig } from './components/config/config';
 import { HelmDocumentSymbolProvider } from './helm.symbolProvider';
 import { HelmBlockMatchingProvider } from './helm.blockMatchingProvider';
 import { findParentYaml } from './yaml-support/yaml-navigation';
@@ -82,7 +81,7 @@ import { APIBroker } from './api/contract/api';
 import { apiBroker } from './api/implementation/apibroker';
 import { sleep } from './sleep';
 import { CloudExplorer, CloudExplorerTreeNode } from './components/cloudexplorer/cloudexplorer';
-import { mergeToKubeconfig, getKubeconfigPath, getKubeconfigFiles, KubeconfigPath } from './components/kubectl/kubeconfig';
+import { mergeToKubeconfig, getKubeconfigPath, hasExistingKubeconfigFile, onDidChangeKubeconfigSettings, warnIfKubeconfigMissing, KubeconfigPath } from './components/kubectl/kubeconfig';
 import { PortForwardStatusBarManager } from './components/kubectl/port-forward-ui';
 import { getDefaultImageName } from './image/imageUtils';
 import { getCurrentBuildTool } from './image/imageToolRegistry';
@@ -112,6 +111,16 @@ const configMapProvider = new configmaps.ConfigMapTextProvider(kubectl);
 const git = new Git(shell);
 const activeContextTracker = activeContextTrackerCreate(kubectl);
 const onDidChangeKubeconfigEmitter = new vscode.EventEmitter<KubeconfigPath>();
+
+function handleKubeconfigChanged(): void {
+    WatchManager.instance().clear();
+    telemetry.invalidateClusterType(undefined, kubectl);
+    try {
+        onDidChangeKubeconfigEmitter.fire(getKubeconfigPath());
+    } catch (err) {
+        console.warn(`Error reading kubeconfig path: ${err}`);
+    }
+}
 
 export const overwriteMessageItems: vscode.MessageItem[] = [
     {
@@ -144,7 +153,6 @@ export const HELM_TPL_MODE: vscode.DocumentFilter = { language: "helm", scheme: 
 // your extension is activated the very first time the command is executed
 export async function activate(context: vscode.ExtensionContext): Promise<APIBroker> {
     initialiseProxyLifecycle(context, activeContextTracker.activeChanged, onDidChangeKubeconfigEmitter.event);
-    await validateKubeconfigPath();
     setAssetContext(context);
 
     await fixOldInstalledBinaryPermissions(shell);
@@ -328,6 +336,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
         // Telemetry
         registerTelemetry(context),
 
+        onDidChangeKubeconfigSettings(handleKubeconfigChanged),
+
         treeProvider.initialize()
     ];
 
@@ -422,6 +432,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
     vscode.workspace.registerTextDocumentContentProvider(configmaps.uriScheme, configMapProvider);
 
     recommendExtensions(kubectl, context);
+
+    // Run without awaiting so startup does not hang on the warning prompt.
+    warnIfKubeconfigMissing(useKubeconfigKubernetes).catch((err) => {
+        console.warn(`Error validating kubeconfig path: ${err}`);
+    });
 
     return apiBroker(clusterProviderRegistry, kubectl, portForwardStatusBarManager, treeProvider, cloudExplorer, localTunnelDebugger, onDidChangeKubeconfigEmitter, activeContextTracker, kubectlUtils.onDidChangeNamespaceEmitter);
 }
@@ -2208,7 +2223,9 @@ async function createClusterKubernetes() {
     }
 }
 
-const ADD_NEW_KUBECONFIG_PICK = "+ Add new kubeconfig";
+const ADD_NEW_KUBECONFIG_PICK: KnownKubeconfig = { label: "+ Add new kubeconfig", entry: "" };
+
+let latestKubeconfigSelection: KnownKubeconfig | undefined;
 
 async function useKubeconfigKubernetes(kubeconfig?: string): Promise<void> {
     // prevents miscelanneous context arguments from being processed
@@ -2224,76 +2241,42 @@ async function useKubeconfigKubernetes(kubeconfig?: string): Promise<void> {
     if (!kc) {
         return;
     }
-    // check to see if kubeconfig file path exists
-    if (!fs.existsSync(kc)) {
-        // prompts user to remove the entry from known configs
+    latestKubeconfigSelection = kc;
+    const useWsl = config.getUseWsl();
+    const exists = await hasExistingKubeconfigFile(useWsl ? { pathType: 'wsl', wslPath: kc.label } : { pathType: 'host', hostPath: kc.label });
+    // Ignores the result if a newer selection or WSL change happened during the check.
+    if (latestKubeconfigSelection !== kc || useWsl !== config.getUseWsl()) {
+        return;
+    }
+    if (!exists) {
         const removePick = await vscode.window.showWarningMessage(
-            `Kubeconfig file not found at path: ${kc}. Do you want to remove this entry from your known configs?`,
+            `Kubeconfig file not found at path: ${kc.label}. Do you want to remove this entry from your known configs?`,
             'Yes', 'No'
         );
 
-        // if user chooses to remove the entry, remove it from known configs
         if (removePick === 'Yes') {
-            const knownKubeconfigs = getKnownKubeconfigs();
-            const updatedKubeconfigs = knownKubeconfigs.filter((path) => path !== kc);
-            config.setConfigValue('vs-kubernetes.knownKubeconfigs', updatedKubeconfigs);
+            await removeKnownKubeconfig(kc.entry);
             vscode.window.showInformationMessage(`Removed invalid kubeconfig from settings.`);
         }
         return;
     }
-    await setActiveKubeconfig(kc);
-    onDidChangeKubeconfigEmitter.fire(getKubeconfigPath());
-    telemetry.invalidateClusterType(undefined, kubectl);
+    await setActiveKubeconfig(kc.label);
 }
 
-async function validateKubeconfigPath() {
-    // kubeconfig existence check
-    const kc = getKubeconfigPath();
-    const paths = getKubeconfigFiles(kc);
-    for (const path of paths) {
-        let exists: boolean;
-        if (kc.pathType === 'host') {
-            exists = fs.existsSync(path);
-        } else {
-        // on WSL, shell out to test if the file exists
-            try {
-                execFileSync('wsl.exe', ['--exec', 'test', '-e', path], { stdio: 'ignore' });
-                exists = true;
-            } catch {
-                exists = false;
-            }
-        }
-
-        // suppressKubeconfigNotFound (vs-kubernetes.suppress-kubeconfig-not-found-alerts)
-        // hides this startup "add a new one?" prompt when enabled.
-        if (!exists && !config.suppressKubeconfigNotFound()) {
-        const choice = await vscode.window.showWarningMessage(
-            `Kubeconfig not found at: ${path}. Add a new one?`,
-            'Add',
-            'Cancel'
-        );
-        if (choice === 'Add') {
-            await useKubeconfigKubernetes();
-        }
-        break;
-        }
-    }
-}
-
-async function getKubeconfigSelection(kubeconfig?: string): Promise<string | undefined> {
-    if (kubeconfig) {
-        return kubeconfig;
-    }
+async function getKubeconfigSelection(kubeconfig?: string): Promise<KnownKubeconfig | undefined> {
     const knownKubeconfigs = getKnownKubeconfigs();
-    const picks = [ ADD_NEW_KUBECONFIG_PICK, ...knownKubeconfigs ];
-    const pick = await vscode.window.showQuickPick(picks);
+    if (kubeconfig) {
+        return knownKubeconfigs.find((known) => known.label === kubeconfig) ?? { label: kubeconfig, entry: kubeconfig };
+    }
+    const pick = await vscode.window.showQuickPick([ADD_NEW_KUBECONFIG_PICK, ...knownKubeconfigs]);
 
     if (pick === ADD_NEW_KUBECONFIG_PICK) {
         const kubeconfigUris = await vscode.window.showOpenDialog({});
         if (kubeconfigUris && kubeconfigUris.length === 1) {
-            const kubeconfigPath = kubeconfigUris[0].fsPath;
-            await addKnownKubeconfig(kubeconfigPath);
-            return kubeconfigPath;
+            const selectedPath = kubeconfigUris[0].fsPath;
+            const newPath = config.getUseWsl() ? await hostPathToWsl(selectedPath) : selectedPath;
+            await addKnownKubeconfig(newPath);
+            return { label: newPath, entry: newPath };
         }
         return undefined;
     }

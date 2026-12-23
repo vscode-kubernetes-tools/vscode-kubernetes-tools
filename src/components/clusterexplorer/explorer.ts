@@ -143,19 +143,14 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             console.log('Failed getting id for watch.');
             return;
         }
-        const namespace = await kubectlUtils.currentNamespace(this.kubectl);
-        const apiUri = await node.apiURI(this.kubectl, namespace);
-        if (!apiUri) {
-            console.log('Api URI is not valid.');
-            return;
-        }
+        const getApiUri = async () => node.apiURI(this.kubectl, await kubectlUtils.currentNamespace(this.kubectl));
         const onWatchNotification = (type: string, _obj: any) => {
             if (type) {
                 this.queueRefresh(node);
             }
         };
 
-        WatchManager.instance().addWatch(id, apiUri, undefined, onWatchNotification);
+        await WatchManager.instance().addWatch(id, getApiUri, onWatchNotification);
     }
 
     stopWatching(node: ClusterExplorerNode): void

@@ -1,7 +1,7 @@
 import { ExecResult } from '../../binutilplusplus';
 import { Kubectl } from '../../kubectl';
 import { LongRunningUIOptions } from '../../host';
-import { executeCommand } from '../../process';
+import { execWsl } from '../../wsl';
 
 type FileCommand = 'create' | 'apply' | 'delete';
 
@@ -13,24 +13,15 @@ export function replaceFromStdinArgs(namespace: string): string[] {
     return ['replace', '-f', '-', '--namespace', namespace];
 }
 
-export type CommandExecutor = typeof executeCommand;
-
-export async function hostPathToWsl(filePath: string, execute: CommandExecutor = executeCommand): Promise<string> {
+export async function hostPathToWsl(filePath: string, execute = execWsl): Promise<string> {
     if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(filePath)) {
         return filePath;
     }
-    const result = await execute({
-        executable: 'wsl.exe',
-        args: wslPathArgs(filePath),
-    });
+    const result = await execute(['/bin/wslpath', '-a', '-u', filePath]);
     if (result.code !== 0 || !result.stdout.trim()) {
         throw new Error('Unable to convert the Windows path for WSL.');
     }
     return result.stdout.trim();
-}
-
-export function wslPathArgs(filePath: string): string[] {
-    return ['--exec', 'wslpath', '-a', '-u', filePath];
 }
 
 export function getResourceFileDataArgs(resourceType: string, resourceName: string, namespace: string): string[] {
