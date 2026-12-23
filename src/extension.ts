@@ -337,6 +337,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
 
     telemetry.invalidateClusterType(undefined, kubectl);
 
+    // Runs before anything that waits for a sign-in, so users can opt out while one is pending.
+    const checkNotice = () => showClusterConnectionNotice(context).catch((err) => console.log(`Cluster connection notice failed: ${err}`));
+    context.subscriptions.push(activeContextTracker.activeChanged(checkNotice));
+    checkNotice();
+
     await azureclusterprovider.init(clusterProviderRegistry, { shell: shell, fs: fs });
     await minikubeclusterprovider.init(clusterProviderRegistry, { minikube });
     // On save, refresh the Helm YAML preview.
@@ -426,10 +431,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
     vscode.workspace.registerTextDocumentContentProvider(configmaps.uriScheme, configMapProvider);
 
     recommendExtensions(kubectl, context);
-
-    const checkNotice = () => showClusterConnectionNotice(context).catch((err) => console.log(`Cluster connection notice failed: ${err}`));
-    context.subscriptions.push(activeContextTracker.activeChanged(checkNotice));
-    checkNotice();
 
     return apiBroker(clusterProviderRegistry, kubectl, portForwardStatusBarManager, treeProvider, cloudExplorer, localTunnelDebugger, onDidChangeKubeconfigEmitter, activeContextTracker, kubectlUtils.onDidChangeNamespaceEmitter);
 }

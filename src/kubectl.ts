@@ -727,11 +727,7 @@ async function unquotedBaseKubectlPath(context: Context): Promise<string> {
 }
 
 async function baseKubectlPath(context: Context): Promise<string> {
-    let bin = await unquotedBaseKubectlPath(context);
-    if (bin && bin.includes(' ')) {
-        bin = `"${bin}"`;
-    }
-    return bin;
+    return binutil.quoteExecutable(context.shell, await unquotedBaseKubectlPath(context));
 }
 
 async function asLines(context: Context, command: string): Promise<Errorable<string[]>> {

@@ -1,6 +1,8 @@
 import * as assert from 'assert';
 import * as sinon from 'sinon';
 import * as path from 'path';
+import * as nativeFs from 'fs';
+import * as os from 'os';
 import * as vscode from 'vscode';
 import { EventEmitter as NodeEventEmitter } from 'events';
 import { PassThrough } from 'stream';
@@ -258,7 +260,7 @@ suite('On-demand cluster connection', () => {
 
     suite('inferred kubectl version', () => {
         const shellExec = sinon.stub();
-        const shell = { ...shellModule.shell, exec: shellExec, home: () => '/home/user', isWindows: () => false, isUnix: () => true, platform: () => shellModule.Platform.Linux, execOpts: () => ({ env: { SystemRoot: 'C:\\Windows' } }) };
+        const shell = { ...shellModule.shell, exec: shellExec, execStreaming: shellExec, home: () => '/home/user', isWindows: () => false, isUnix: () => true, platform: () => shellModule.Platform.Linux, execOpts: () => ({ env: { SystemRoot: 'C:\\Windows' } }) };
         const cacheDir = path.join(vsKubernetesFolder(shell), 'tools', 'kubectl', 'autoversion');
         const binary = (version: string) => path.join(cacheDir, version, formatBin('kubectl', shell.platform())!);
         let configuredPath: sinon.SinonStub;
@@ -300,6 +302,27 @@ suite('On-demand cluster connection', () => {
             assert.deepStrictEqual(await commandRun(), ['/configured/kubectl', 'get', 'pods']);
 
             sinon.assert.notCalled(shellExec);
+        });
+
+        test('does not run shell syntax from the PATH directory of a local kubectl', async function () {
+            if (process.platform === 'win32') {
+                this.skip();
+            }
+            useAccess(true);
+            const cwd = nativeFs.mkdtempSync(path.join(os.tmpdir(), 'kubectl-quoting-'));
+            const local = path.join(cwd, 'a b;$(touch ran)`touch ran`"&', 'kubectl');
+            nativeFs.mkdirSync(path.dirname(local));
+            nativeFs.writeFileSync(local, '#!/bin/sh\necho "$@"\n', { mode: 0o755 });
+            pathLookup.resolves(local);
+            shellExec.callsFake((command: string) => shellModule.shell.execCore(command, { cwd, async: true }));
+            try {
+                const result = await kubectl.invokeCommand('get pods');
+                assert.strictEqual(result.resultKind === 'exec-succeeded' && result.stdout.trim(), 'get pods');
+                assert.strictEqual((await kubectl.legacyInvokeAsync('get nodes'))?.stdout.trim(), 'get nodes');
+                assert.deepStrictEqual(nativeFs.readdirSync(cwd), [path.basename(path.dirname(local))]);
+            } finally {
+                nativeFs.rmSync(cwd, { recursive: true, force: true });
+            }
         });
 
         test('installs kubectl for a command run before connecting when there is no local copy', async () => {

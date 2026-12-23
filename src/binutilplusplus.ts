@@ -9,7 +9,7 @@ import { parseLineOutput } from './outputUtils';
 import { Dictionary } from './utils/dictionary';
 import { monitorForAuthPrompt } from './shell';
 import { CommandInvocation, executeCommand, executeCommandPiped, renderArgsForDisplay, snapPipeInvocation, spawnCommand } from './process';
-import { execPath, findBinaryPath, isWindowsCommandScript, wslBinaryPathExists } from './binutil';
+import { execPath, findBinaryPath, isWindowsCommandScript, quoteExecutable, wslBinaryPathExists } from './binutil';
 import { getWindowsSystemExecutable } from './wsl';
 
 export interface ExternalBinary {
@@ -184,11 +184,7 @@ async function executablePath(context: Context): Promise<string> {
 }
 
 async function baseBinPath(context: Context): Promise<string> {
-    let binPath = await unquotedBaseBinPath(context);
-    if (binPath && binPath.includes(' ')) {
-        binPath = `"${binPath}"`;
-    }
-    return binPath;
+    return quoteExecutable(context.shell, await unquotedBaseBinPath(context));
 }
 
 async function commandInvocation(context: Context, args: readonly string[]): Promise<CommandInvocation> {
