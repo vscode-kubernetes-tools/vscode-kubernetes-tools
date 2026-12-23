@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import * as config from '../../src/components/config/config';
-import { checkForBinary, findBinaryPath, wslBinaryPathExists } from '../../src/binutil';
+import { checkForBinary, findBinaryPath, quoteExecutable, wslBinaryPathExists } from '../../src/binutil';
 import { Context, findBinary, invokeForResult, invokeForResultArgs } from '../../src/binutilplusplus';
 import * as processApi from '../../src/process';
 import type { FS } from '../../src/fs';
@@ -135,6 +135,15 @@ suite('Binary discovery security', () => {
             cwd: 'C:\\workspace',
             env,
         });
+    });
+
+    test('quotes executable paths only when a shell would interpret them', () => {
+        const unix = fakeShell(false, {});
+        const windows = fakeShell(true, {});
+        assert.strictEqual(quoteExecutable(unix, '/usr/local/bin/kubectl'), '/usr/local/bin/kubectl');
+        assert.strictEqual(quoteExecutable(unix, '/a b/$(x)`y`"z"\\w;&/kubectl'), '"/a b/\\$(x)\\`y\\`\\"z\\"\\\\w;&/kubectl"');
+        assert.strictEqual(quoteExecutable(windows, 'C:\\Tools\\kubectl.exe'), 'C:\\Tools\\kubectl.exe');
+        assert.strictEqual(quoteExecutable(windows, 'C:\\R&D (x86)\\kubectl.exe'), '"C:\\R&D (x86)\\kubectl.exe"');
     });
 });
 

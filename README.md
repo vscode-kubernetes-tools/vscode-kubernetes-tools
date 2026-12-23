@@ -94,6 +94,19 @@ If you want to skip TLS verification for a particular cluster, you can edit your
     name: my-insecure-cluster:443
 ```
 
+### Cluster connections and sign-in
+
+By default, the extension connects to your current cluster in the background as soon as it loads (when you open a YAML or Helm file). It does this to load YAML schemas for the cluster, check for recommended extensions, and record the cluster type for telemetry. If your kubeconfig signs in through a credential plugin such as `kubelogin`, each of these connections can start a sign-in.
+
+Set `vscode-kubernetes.cluster-connection` to `on-demand` to hold that work until you select **Connect to cluster** in the Clusters view. Connecting sends a single request first, and background work starts only if it succeeds. The window then stays connected, including after you switch contexts, until it is closed or reloaded. Switching to `on-demand` takes effect after the window reloads.
+
+Until you connect:
+
+* The Clusters view lists your local contexts and a **Connect to cluster** item, without loading resources.
+* YAML files use the built-in schema. Files already open keep it until you reopen them.
+* The kubectl and Helm APIs offered to other extensions return `undefined` instead of launching processes.
+* Commands you run yourself still contact the cluster, but do not start background work. Restored Kubernetes resource or Helm release tabs also still load their contents.
+
 ## Commands and features
 
 `vs-kubernetes-tools` supports a number of commands for interacting with Kubernetes; these are accessible via the command menu (`Ctrl+Shift+P`) and may be bound to keys in the normal way.
@@ -221,6 +234,7 @@ Minikube tools to be installed and available on your PATH.
        * `vs-kubernetes.enable-minimal-workflow` - Enables the minimal workflow for several actions (Get, Describe, Scale, Expose, Switch). By executing one of those commands the queries to the cluster are reduced at minimum and users are able to freely type the resource name to use.
        * `resource-commands-on-files` - If true, show Kubernetes resource commands (Create, Apply, Delete) on file context menu for all YAML files.
    * `vsdocker.imageUser` - Image prefix for the container images e.g. 'docker.io/brendanburns'
+   * `vscode-kubernetes.cluster-connection` - When the extension connects to your current cluster for background work: `automatic` (default) or `on-demand`. See [Cluster connections and sign-in](#cluster-connections-and-sign-in).
    * `checkForMinikubeUpgrade` - On extension startup, notify if a minikube upgrade is available. Defaults to true.
    * `disable-lint` - Disable all linting of Kubernetes files
    * `disable-linters` - Disable specific linters by name

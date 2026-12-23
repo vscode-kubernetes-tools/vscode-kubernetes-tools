@@ -6,11 +6,13 @@ import * as kubectlUtils from '../../kubectlUtils';
 import { sleep } from '../../sleep';
 import * as providerResult from '../../utils/providerresult';
 import { refreshExplorer } from '../clusterprovider/common/explorer';
+import { CONNECT_CLUSTER_COMMAND, clusterAccess } from '../clusteraccess/cluster-access';
 import { affectsUs, getResourcesToBeWatched } from '../config/config';
 import { WatchManager } from '../kubectl/watch';
 import { ExplorerExtender, ExplorerUICustomizer } from './explorer.extension';
 import { ClusterExplorerNode, ClusterExplorerResourceNode } from './node';
 import { ContextNode, MiniKubeContextNode } from './node.context';
+import { MessageNode } from './node.message';
 
 // Each item in the explorer is modelled as a ClusterExplorerNode.  This
 // is a discriminated union, using a nodeType field as its discriminator.
@@ -103,6 +105,9 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             treeDataProvider: this,
             showCollapseAll: true
         });
+        if (!clusterAccess.isAllowed()) {
+            clusterAccess.whenAllowed.then(() => this.refresh());
+        }
         return vscode.Disposable.from(
 			viewer,
             viewer.onDidCollapseElement(this.onElementCollapsed, this),
@@ -112,6 +117,9 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
 
     getTreeItem(element: ClusterExplorerNode): vscode.TreeItem | Thenable<vscode.TreeItem> {
         const baseTreeItem = element.getTreeItem();
+        if (!clusterAccess.isAllowed()) {
+            return baseTreeItem;
+        }
 
         const extensionAwareTreeItem = providerResult.transform(baseTreeItem, (ti) => {
             if ('kind' in element && 'apiName' in element.kind && element.kind.apiName) {
@@ -130,6 +138,9 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
     }
 
     getChildren(parent?: ClusterExplorerNode): vscode.ProviderResult<ClusterExplorerNode[]> {
+        if (!clusterAccess.isAllowed()) {
+            return parent ? [connectClusterNode()] : this.getClusters().then((clusters) => [connectClusterNode(), ...clusters]);
+        }
         const baseChildren = this.getChildrenBase(parent);
         const contributedChildren = this.extenders
                                         .filter((e) => e.contributesChildren(parent))
@@ -295,6 +306,15 @@ export class KubernetesExplorer implements vscode.TreeDataProvider<ClusterExplor
             return new ContextNode(context.contextName, context);
         });
     }
+}
+
+function connectClusterNode(): MessageNode {
+    return new MessageNode(
+        'Connect to cluster',
+        'Connect to the current cluster and start background updates.',
+        { command: CONNECT_CLUSTER_COMMAND, title: 'Connect to Cluster' },
+        new vscode.ThemeIcon('plug')
+    );
 }
 
 function treeItemLabel(label: string | vscode.TreeItemLabel): string {

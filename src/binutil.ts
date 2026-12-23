@@ -137,6 +137,15 @@ export function execPath(shell: Shell, basePath: string): string {
     return bin;
 }
 
+// Quotes an executable path for a shell command string.
+export function quoteExecutable(shell: Shell, executable: string): string {
+    const windows = shell.isWindows();
+    if ((windows ? /^[\w.\/:\\-]+$/ : /^[\w.\/-]+$/).test(executable)) {
+        return executable;
+    }
+    return `"${windows ? executable : executable.replace(/[\\$`"]/g, '\\$&')}"`;
+}
+
 export function isWindowsCommandScript(shell: Shell, executable: string): boolean {
     return shell.isWindows() && /\.(?:cmd|bat)$/i.test(executable.replace(/"$/, ''));
 }

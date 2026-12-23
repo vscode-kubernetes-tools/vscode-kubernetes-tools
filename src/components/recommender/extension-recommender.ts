@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { Kubectl } from '../../kubectl';
 import { ignoreK8sRecommendations, setConfigValue } from '../config/config';
+import { clusterAccess } from '../clusteraccess/cluster-access';
 
 interface Recommendations {
     [crdApi: string]: string[];
@@ -38,6 +39,7 @@ async function readRecommendation(extPath: string): Promise<Recommendations> {
 }
 
 export async function recommendExtensions(kubectl: Kubectl, context: vscode.ExtensionContext): Promise<void> {
+    await clusterAccess.whenAllowed;
     const setting = vscode.workspace.getConfiguration('extensions').inspect('ignoreRecommendations');
     const globalValue = setting && setting.globalValue ? setting.globalValue : false;
     if (globalValue

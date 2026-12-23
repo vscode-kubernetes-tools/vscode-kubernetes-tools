@@ -8,6 +8,7 @@ import * as util from "./yaml-util";
 import { Kubectl } from '../kubectl';
 import { ActiveValueTracker } from '../components/contextmanager/active-value-tracker';
 import { BackgroundContextCache } from '../components/contextmanager/background-context-cache';
+import { clusterAccess } from '../components/clusteraccess/cluster-access';
 import { KubernetesClusterSchemaHolder } from './schema-holder';
 import { shouldSkip } from './consideration-filter';
 
@@ -20,13 +21,19 @@ declare type YamlSchemaContributor = (schema: string,
                                        requestSchema: (resource: string) => string | undefined,
                                        requestSchemaContent: (uri: string) => string) => void;
 
-let schemas: BackgroundContextCache<KubernetesClusterSchemaHolder> | null = null;
+let builtInSchema: KubernetesClusterSchemaHolder | undefined;
+let schemas: BackgroundContextCache<KubernetesClusterSchemaHolder> | undefined;
+
+// Returns the cluster schema, or the built-in one until cluster access is allowed.
+function activeSchema(): KubernetesClusterSchemaHolder | undefined {
+    return schemas ? schemas.active() : builtInSchema;
+}
 
 export async function registerYamlSchemaSupport(activeContextTracker: ActiveValueTracker<string | null>, kubectl: Kubectl): Promise<void> {
-    schemas = new BackgroundContextCache(
-        activeContextTracker,
-        () => KubernetesClusterSchemaHolder.fromActiveCluster(kubectl),
-        KubernetesClusterSchemaHolder.fallback());
+    const fallback = builtInSchema = KubernetesClusterSchemaHolder.fallback();
+    clusterAccess.whenAllowed.then(() => {
+        schemas = new BackgroundContextCache(activeContextTracker, () => KubernetesClusterSchemaHolder.fromActiveCluster(kubectl), fallback);
+    });
 
     const yamlPlugin: any = await activateYamlExtension();
     if (!yamlPlugin || !yamlPlugin.registerContributor) {
@@ -46,8 +53,8 @@ function requestYamlSchemaUriCallback(resource: string): string | undefined {
         }
         const yamlDocs = yamlLocator.getYamlDocuments(textEditor.document);
         const choices: string[] = [];
-        const activeSchema = schemas && schemas.active();
-        if (!activeSchema) {
+        const schema = activeSchema();
+        if (!schema) {
             return undefined;
         }
         yamlDocs.forEach((doc) => {
@@ -61,7 +68,7 @@ function requestYamlSchemaUriCallback(resource: string): string | undefined {
                 if (apiVersion && kind) {
                     const qualifiedKind = apiVersion + GROUP_VERSION_KIND_SEPARATOR + kind;
                     // Check we have a schema here - returning undefined from the schema content callback reports an error
-                    if (activeSchema.lookup(qualifiedKind)) {
+                    if (schema.lookup(qualifiedKind)) {
                         choices.push(qualifiedKind);
                     }
                 }
@@ -81,10 +88,6 @@ function requestYamlSchemaContentCallback(uri: string): string | undefined {
     if (!parsedUri.path || !parsedUri.path.startsWith('/')) {
         return undefined;
     }
-    if (!schemas) {
-        return undefined;
-    }
-
     // slice(1) to remove the first '/' in schema
     // eg: kubernetes://schema/io.k8s.kubernetes.pkg.apis.extensions.v1beta1.httpingresspath will have
     // path '/io.k8s.kubernetes.pkg.apis.extensions.v1beta1.httpingresspath'
@@ -96,7 +99,7 @@ function requestYamlSchemaContentCallback(uri: string): string | undefined {
         // https://github.com/redhat-developer/yaml-language-server/pull/81
         return JSON.stringify({ schemaSequence: manifestRefList });
     }
-    const schema = schemas.active().lookup(manifestType);
+    const schema = activeSchema()?.lookup(manifestType);
 
     // convert it to string since vscode-yaml need the string format
     if (schema) {

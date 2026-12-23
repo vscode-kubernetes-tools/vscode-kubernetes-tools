@@ -9,6 +9,7 @@ import { parseLineOutput } from './outputUtils';
 import * as compatibility from './components/kubectl/compatibility';
 import { getActiveKubeconfig, getToolPath, affectsUs, getUseWsl, KubectlVersioning, suppressKubectlNotFound } from './components/config/config';
 import { ensureSuitableKubectl } from './components/kubectl/autoversion';
+import { clusterAccess } from './components/clusteraccess/cluster-access';
 import { invokeForResult, invokeForResultArgs, ExternalBinary, FindBinaryStatus, ExecResult, ExecSucceeded, discardFailureInteractive, logText, parseJSON, findBinary, showErrorMessageWithInstallPrompt, parseTable, ExecBinNotFound, invokeTracking, FailedExecResult, ParsedExecResult, parseLinedText, BackgroundExecResult, invokeBackground, RunningProcess, ArgsBackgroundExecResult, invokeBackgroundArgs } from './binutilplusplus';
 import { updateYAMLSchema } from './yaml-support/yaml-schema';
 import { Dictionary } from './utils/dictionary';
@@ -284,7 +285,7 @@ class KubectlImpl implements Kubectl {
     }
 
     async checkPossibleIncompatibility(afterError: ExecResult): Promise<void> {
-        if (checkedCompatibility) {
+        if (checkedCompatibility || !clusterAccess.isAllowed()) {
             return;
         }
         if (afterError.resultKind === 'exec-bin-not-found') {
@@ -576,7 +577,7 @@ async function invokeAsync(context: Context, command: string, stdin?: string, ca
 }
 
 async function checkPossibleIncompatibilityLegacy(context: Context): Promise<void> {
-    if (checkedCompatibility) {
+    if (checkedCompatibility || !clusterAccess.isAllowed()) {
         return;
     }
     checkedCompatibility = true;
@@ -726,11 +727,7 @@ async function unquotedBaseKubectlPath(context: Context): Promise<string> {
 }
 
 async function baseKubectlPath(context: Context): Promise<string> {
-    let bin = await unquotedBaseKubectlPath(context);
-    if (bin && bin.includes(' ')) {
-        bin = `"${bin}"`;
-    }
-    return bin;
+    return binutil.quoteExecutable(context.shell, await unquotedBaseKubectlPath(context));
 }
 
 async function asLines(context: Context, command: string): Promise<Errorable<string[]>> {

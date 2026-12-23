@@ -98,6 +98,8 @@ import { setAssetContext } from './assets';
 import { fixOldInstalledBinaryPermissions } from './components/installer/fixwriteablebinaries';
 import { interpolateVariables } from './utils/interpolation';
 import { AKSProvider } from './components/cloudprovider/aksprovider';
+import { CONNECT_CLUSTER_COMMAND, clusterAccess, connectToCluster, onClusterConnectionSettingChanged } from './components/clusteraccess/cluster-access';
+import { showClusterConnectionNotice } from './components/clusteraccess/cluster-connection-notice';
 import { createJobFromCronJobArgs, exposeResourceArgs, remoteShellCommandArgs, restartResourceArgs, runImageArgs, scaleResourceArgs } from './components/kubectl/workload-commands';
 
 let explainActive = false;
@@ -217,6 +219,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
         registerCommand('extension.vsKubernetesSelectPod', selectPodKubernetes),
         registerCommand('extension.vsKubernetesConfigureFromCluster', configureFromClusterKubernetes),
         registerCommand('extension.vsKubernetesCreateCluster', createClusterKubernetes),
+        registerCommand(CONNECT_CLUSTER_COMMAND, () => connectToCluster(kubectl)),
         registerCommand('extension.vsKubernetesRefreshExplorer', () => treeProvider.refresh()),
         registerCommand('extension.vsKubernetesRefreshHelmRepoExplorer', () => helmRepoTreeProvider.refresh()),
         registerCommand('extension.vsKubernetesRefreshCloudExplorer', () => cloudExplorer.refresh()),
@@ -328,10 +331,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<APIBro
         // Telemetry
         registerTelemetry(context),
 
-        treeProvider.initialize()
+        treeProvider.initialize(),
+        vscode.workspace.onDidChangeConfiguration(onClusterConnectionSettingChanged)
     ];
 
     telemetry.invalidateClusterType(undefined, kubectl);
+
+    // Runs before anything that waits for a sign-in, so users can opt out while one is pending.
+    const checkNotice = () => showClusterConnectionNotice(context).catch((err) => console.log(`Cluster connection notice failed: ${err}`));
+    context.subscriptions.push(activeContextTracker.activeChanged(checkNotice));
+    checkNotice();
 
     await azureclusterprovider.init(clusterProviderRegistry, { shell: shell, fs: fs });
     await minikubeclusterprovider.init(clusterProviderRegistry, { minikube });
@@ -552,6 +561,11 @@ async function explain(obj: any, field: string): Promise<string | null> {
         }
 
         if (!swaggerSpecPromise) {
+            // Hovering doesn't retry a failed request until cluster access is allowed.
+            if (!clusterAccess.isAllowed()) {
+                resolve(null);
+                return;
+            }
             swaggerSpecPromise = explainer.readSwagger();
         }
 

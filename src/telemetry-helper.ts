@@ -1,6 +1,7 @@
 import { reporter } from './telemetry';
 import { Kubectl } from './kubectl';
 import { ExecResult } from './binutilplusplus';
+import { clusterAccess } from './components/clusteraccess/cluster-access';
 
 export function telemetrise(command: string, kubectl: Kubectl, callback: (...args: any[]) => any): (...args: any[]) => any {
     return (a) => {
@@ -117,6 +118,9 @@ function telemetryReasonOf(reason: NonDeterminationReason): string {
 }
 
 async function loadCachedClusterType(kubectl: Kubectl) {
+    if (!clusterAccess.isAllowed()) {
+        return;
+    }
     if (latestContextName && knownClusters[latestContextName]) {
         [cachedClusterType, cachedReason] = knownClusters[latestContextName];
     }

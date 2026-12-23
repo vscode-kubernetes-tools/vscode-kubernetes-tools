@@ -16,6 +16,8 @@ import { mkdirp } from 'mkdirp';
 import { platformUrlString, formatBin, platformArch, vsKubernetesFolder } from '../installer/installationlayout';
 import * as installer from '../installer/installer';
 import { ExecResult } from '../../binutilplusplus';
+import { findBinaryPath } from '../../binutil';
+import { clusterAccess } from '../clusteraccess/cluster-access';
 
 const AUTO_VERSION_CACHE_FILE = getCachePath(shell);  // TODO: awkward that we're using a hardwired shell here but parameterising it elsewhere
 const AUTO_VERSION_CACHE = new FileBacked<ClusterVersionCache>(fs, AUTO_VERSION_CACHE_FILE, defaultClusterVersionCache);
@@ -26,21 +28,32 @@ interface ClusterVersionCache {
     readonly versions: Dictionary<string>;
 }
 
+interface LocalKubectl {
+    readonly kubectl: Kubectl;
+    readonly path: string;
+}
+
 export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host: Host): Promise<string | undefined> {
     if (!(await fs.existsAsync(getBasePath(shell)))) {
         await mkdirp(getBasePath(shell));
     }
 
-    const bootstrapperKubectl = await ensureBootstrapperKubectl(kubectl, shell, host);
-    if (!bootstrapperKubectl) {
+    const bootstrapper = await ensureBootstrapperKubectl(kubectl, shell, host);
+    if (!bootstrapper) {
         return undefined;
     }
 
-    const context = await getCurrentContext(bootstrapperKubectl, { silent: true });
+    // Matching the server version needs a cluster request, so the local kubectl is used until access is allowed.
+    const matchingPath = clusterAccess.isAllowed() ? await ensureMatchingKubectl(bootstrapper.kubectl, shell, host) : undefined;
+    return matchingPath ?? bootstrapper.path;
+}
+
+async function ensureMatchingKubectl(kubectl: Kubectl, shell: Shell, host: Host): Promise<string | undefined> {
+    const context = await getCurrentContext(kubectl, { silent: true });
     if (!context) {
         return undefined;
     }
-    const serverVersion = await getServerVersion(bootstrapperKubectl, context.contextName);
+    const serverVersion = await getServerVersion(kubectl, context.contextName);
     if (!serverVersion) {
         return undefined;
     }
@@ -159,9 +172,12 @@ function defaultClusterVersionCache(): ClusterVersionCache {
     return { derivedFromKubeconfig: undefined, versions: {} };
 }
 
-async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host): Promise<Kubectl | undefined> {
+async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host): Promise<LocalKubectl | undefined> {
     if (await naiveKubectl.ensurePresent({ silent: true })) {
-        return naiveKubectl;
+        const naivePath = getToolPath(host, shell, 'kubectl') || await findBinaryPath(shell, 'kubectl');
+        if (naivePath) {
+            return { kubectl: naiveKubectl, path: naivePath };
+        }
     }
 
     // There's no kubectl where we were hoping to find one. Is there one in
@@ -169,7 +185,7 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
     const existingKubectls = getExistingAutoversionKubectls(shell);
     if (existingKubectls.length > 0) {
         const existingKubectl = existingKubectls[0];
-        return kubectlCreateOnBinary(host, fs, shell, existingKubectl);
+        return { kubectl: kubectlCreateOnBinary(host, fs, shell, existingKubectl), path: existingKubectl };
     }
 
     // Looks like we're going to have to download one
@@ -185,7 +201,7 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
         return undefined;
     }
 
-    return kubectlCreateOnBinary(host, fs, shell, installedToolPath);
+    return { kubectl: kubectlCreateOnBinary(host, fs, shell, installedToolPath), path: installedToolPath };
 }
 
 // TODO: would be nice to make this async

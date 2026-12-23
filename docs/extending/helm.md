@@ -14,7 +14,7 @@ To invoke `helm` through the extension API:
 `invokeCommand` returns a promise, which resolves to either:
 
 * An object containing the exit code, standard output and standard error of `helm`
-* `undefined`, if the Kubernetes extension was unable to invoke `helm` at all
+* `undefined`, if the Kubernetes extension was unable to invoke `helm` at all, or if the user has set `vscode-kubernetes.cluster-connection` to `on-demand` and has not connected yet
 
 The following example uses the Helm API to install a chart:
 
