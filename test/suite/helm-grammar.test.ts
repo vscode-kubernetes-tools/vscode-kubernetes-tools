@@ -111,6 +111,19 @@ image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.App
         assertActionsHighlighted(`# rendered: {{ .Values.inComment }}`);
     });
 
+    test("actions inside a block scalar's header comment", () => {
+        for (const header of ['|', '>-', '|2+']) {
+            const text = `script: ${header} # see {{ .Values.note }} here\n  echo {{ .Values.x }}\nnext: value`;
+            assertActionsHighlighted(text);
+            const scopes = scopesAt(text);
+            assert.ok(scopes[0][text.indexOf('see')].includes('comment.line.number-sign.yaml'), 'the header comment is a comment');
+            assert.ok(scopes[1][2].includes('string.unquoted.block.yaml'), 'the content is still a block scalar');
+            assert.ok(scopes[2][0].includes('entity.name.tag.yaml'), 'the next key keeps its scope');
+        }
+        const junk = 'script: | junk';
+        assert.ok(scopesAt(junk)[0][junk.indexOf('junk')].includes('invalid.illegal.expected-comment-or-newline.yaml'));
+    });
+
     test("backtick raw strings keep braces inside them", () => {
         const text = 'alert: {{ `{{ $labels.instance }} is down` }}';
         const scopes = scopesAt(text);

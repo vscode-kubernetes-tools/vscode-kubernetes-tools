@@ -330,7 +330,7 @@
 				"5": {
 					"patterns": [
 						{
-							"include": "#comment"
+							"include": "#yaml-comment"
 						},
 						{
 							"match": ".+",
@@ -828,7 +828,7 @@
 		"prototype": {
 			"patterns": [
 				{
-					"include": "#comment"
+					"include": "#yaml-comment"
 				},
 				{
 					"include": "#property"
