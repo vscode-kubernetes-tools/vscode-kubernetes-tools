@@ -270,13 +270,13 @@
                     ],
                     "enumDescriptions": [
                         "Connect to the current cluster in the background as soon as the extension loads.",
-                        "Wait until you select Connect to cluster or a Kubernetes command successfully queries the cluster."
+                        "Wait until you select Connect to cluster."
                     ],
                     "default": "automatic",
                     "scope": "application",
                     "order": 0,
                     "title": "Cluster connection",
-                    "markdownDescription": "Background requests for YAML schemas, extension recommendations and telemetry can start a sign-in for clusters that use a credential plugin such as `kubelogin`. With `on-demand`, YAML files use the built-in schema until you connect; files already open keep it until they are reopened."
+                    "markdownDescription": "Background requests for YAML schemas, extension recommendations and telemetry can start a sign-in for clusters that use a credential plugin such as `kubelogin`. With `on-demand`, YAML files use the built-in schema until you connect; files already open keep it until they are reopened. Switching to `on-demand` takes effect after the window reloads."
                 },
                 "vsdocker.imageUser": {
                     "type": "string",

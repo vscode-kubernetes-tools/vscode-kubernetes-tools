@@ -19,7 +19,7 @@ To invoke `kubectl` through the extension API:
 `invokeCommand` returns a promise, which resolves to either:
 
 * An object containing the exit code, standard output and standard error of `kubectl`
-* `undefined`, if the Kubernetes extension was unable to invoke `kubectl` at all
+* `undefined`, if the Kubernetes extension was unable to invoke `kubectl` at all, or if the user has set `vscode-kubernetes.cluster-connection` to `on-demand` and has not connected yet
 
 The following example uses the Kubectl API to implement a 'cordon node' command:
 

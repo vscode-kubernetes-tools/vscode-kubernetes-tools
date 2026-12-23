@@ -39,19 +39,11 @@ async function readRecommendation(extPath: string): Promise<Recommendations> {
 }
 
 export async function recommendExtensions(kubectl: Kubectl, context: vscode.ExtensionContext): Promise<void> {
+    await clusterAccess.whenAllowed;
     const setting = vscode.workspace.getConfiguration('extensions').inspect('ignoreRecommendations');
     const globalValue = setting && setting.globalValue ? setting.globalValue : false;
     if (globalValue
         || ignoreK8sRecommendations()) {
-        return;
-    }
-    const allowed = clusterAccess.captureAccess();
-    if (!allowed()) {
-        const listener = clusterAccess.onDidAllow(() => {
-            listener.dispose();
-            recommendExtensions(kubectl, context);
-        });
-        context.subscriptions.push(listener);
         return;
     }
     try {
@@ -69,9 +61,7 @@ export async function recommendExtensions(kubectl: Kubectl, context: vscode.Exte
             }
         }
 
-        if (allowed()) {
-            await recommendExtensionsToUser(Array.from(extensionToPromote.values()));
-        }
+        recommendExtensionsToUser(Array.from(extensionToPromote.values()));
     } catch (err) {
         // ignore
     }

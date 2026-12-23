@@ -157,13 +157,13 @@ export interface Context {
     readonly host: Host;
     readonly fs: FS;
     readonly shell: Shell;
-    readonly pathfinder: (() => Promise<string | undefined>) | undefined;
+    readonly pathfinder: (() => Promise<string>) | undefined;
     readonly binary: ExternalBinary;
     status: FindBinaryStatus | undefined;
     readonly binaryRevision?: number;
 }
 
-async function unquotedBaseBinPath(context: Context): Promise<string | undefined> {
+async function unquotedBaseBinPath(context: Context): Promise<string> {
     if (context.pathfinder) {
         return await context.pathfinder();
     }
@@ -173,7 +173,7 @@ async function unquotedBaseBinPath(context: Context): Promise<string | undefined
     return context.binary.binBaseName;
 }
 
-async function executablePath(context: Context): Promise<string | undefined> {
+async function executablePath(context: Context): Promise<string> {
     if (context.pathfinder) {
         return await context.pathfinder();
     }
@@ -183,7 +183,7 @@ async function executablePath(context: Context): Promise<string | undefined> {
     return context.binary.binBaseName;
 }
 
-async function baseBinPath(context: Context): Promise<string | undefined> {
+async function baseBinPath(context: Context): Promise<string> {
     let binPath = await unquotedBaseBinPath(context);
     if (binPath && binPath.includes(' ')) {
         binPath = `"${binPath}"`;
@@ -191,11 +191,8 @@ async function baseBinPath(context: Context): Promise<string | undefined> {
     return binPath;
 }
 
-async function commandInvocation(context: Context, args: readonly string[]): Promise<CommandInvocation | undefined> {
+async function commandInvocation(context: Context, args: readonly string[]): Promise<CommandInvocation> {
     const executable = await executablePath(context);
-    if (!executable) {
-        return undefined;
-    }
     if (isWindowsCommandScript(context.shell, executable)) {
         throw new Error(`Configured ${context.binary.displayName} path '${executable}' is a command script; configure an .exe path for shell-free execution.`);
     }
@@ -235,9 +232,6 @@ async function resolveCommandInvocation(context: Context, args: readonly string[
             return { found: false, findResult };
         }
         const invocation = await commandInvocation(context, args);
-        if (!invocation) {
-            return { found: false, findResult: { found: false, how: 'path' } };
-        }
         if (revision === context.binaryRevision) {
             return { found: true, invocation, revision };
         }
@@ -259,9 +253,6 @@ async function resolveLegacyBinary(context: Context): Promise<LegacyBinaryResolu
             return { found: false, findResult };
         }
         const bin = await baseBinPath(context);
-        if (!bin) {
-            return { found: false, findResult: { found: false, how: 'path' } };
-        }
         if (revision === context.binaryRevision) {
             return { found: true, bin, revision };
         }

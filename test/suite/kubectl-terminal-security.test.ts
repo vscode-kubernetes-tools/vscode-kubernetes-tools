@@ -277,7 +277,7 @@ suite('Kubectl terminal security', () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         configuredPath = '/second/kubectl';
         configurationChanged({ affectsConfiguration: (section) => section === 'vscode-kubernetes.kubectl-path' });
-        returnExecution({ completed: Promise.resolve(undefined), terminate });
+        returnExecution({ completed: Promise.resolve(), terminate });
         await launch;
 
         sinon.assert.calledOnce(terminate);
@@ -507,7 +507,7 @@ function fakeHost(
     createTerminal: sinon.SinonStub,
     showErrorMessage: sinon.SinonStub = sinon.stub().resolves(undefined),
     onDidChangeConfiguration: Host['onDidChangeConfiguration'] = () => ({ dispose: () => {} }),
-    runProcessInTerminal: Host['runProcessInTerminal'] = async () => ({ completed: Promise.resolve(undefined), terminate: () => {} })
+    runProcessInTerminal: Host['runProcessInTerminal'] = async () => ({ completed: Promise.resolve(), terminate: () => {} }) as ProcessTerminalExecution
 ): Host {
     return {
         createTerminal,

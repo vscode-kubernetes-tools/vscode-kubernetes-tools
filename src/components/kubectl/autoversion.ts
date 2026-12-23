@@ -15,6 +15,9 @@ import { Host } from '../../host';
 import { mkdirp } from 'mkdirp';
 import { platformUrlString, formatBin, platformArch, vsKubernetesFolder } from '../installer/installationlayout';
 import * as installer from '../installer/installer';
+import { ExecResult } from '../../binutilplusplus';
+import { findBinaryPath } from '../../binutil';
+import { clusterAccess } from '../clusteraccess/cluster-access';
 
 const AUTO_VERSION_CACHE_FILE = getCachePath(shell);  // TODO: awkward that we're using a hardwired shell here but parameterising it elsewhere
 const AUTO_VERSION_CACHE = new FileBacked<ClusterVersionCache>(fs, AUTO_VERSION_CACHE_FILE, defaultClusterVersionCache);
@@ -25,37 +28,42 @@ interface ClusterVersionCache {
     readonly versions: Dictionary<string>;
 }
 
-export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host: Host, isAllowed: () => boolean): Promise<string | undefined> {
+interface LocalKubectl {
+    readonly kubectl: Kubectl;
+    readonly path: string;
+}
+
+export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host: Host): Promise<string | undefined> {
     if (!(await fs.existsAsync(getBasePath(shell)))) {
         await mkdirp(getBasePath(shell));
     }
 
-    if (!isAllowed()) {
-        return undefined;
-    }
-    const bootstrapperKubectl = await ensureBootstrapperKubectl(kubectl, shell, host, isAllowed);
-    if (!bootstrapperKubectl || !isAllowed()) {
+    const bootstrapper = await ensureBootstrapperKubectl(kubectl, shell, host);
+    if (!bootstrapper) {
         return undefined;
     }
 
-    const context = await getCurrentContext(bootstrapperKubectl, { silent: true });
-    if (!context || !isAllowed()) {
+    // Matching the server version needs a cluster request, so the local kubectl is used until access is allowed.
+    const matchingPath = clusterAccess.isAllowed() ? await ensureMatchingKubectl(bootstrapper.kubectl, shell, host) : undefined;
+    return matchingPath ?? bootstrapper.path;
+}
+
+async function ensureMatchingKubectl(kubectl: Kubectl, shell: Shell, host: Host): Promise<string | undefined> {
+    const context = await getCurrentContext(kubectl, { silent: true });
+    if (!context) {
         return undefined;
     }
-    const serverVersion = await getServerVersion(bootstrapperKubectl, context.contextName, isAllowed);
-    if (!serverVersion || !isAllowed()) {
+    const serverVersion = await getServerVersion(kubectl, context.contextName);
+    if (!serverVersion) {
         return undefined;
     }
     if (!(await gotKubectlVersion(shell, serverVersion))) {
-        if (!isAllowed()) {
-            return undefined;
-        }
         const downloaded = await downloadKubectlVersion(shell, host, serverVersion);
         if (!downloaded) {
             return undefined;
         }
     }
-    return isAllowed() ? kubectlVersionPath(shell, serverVersion) : undefined;
+    return kubectlVersionPath(shell, serverVersion);
 }
 
 function getBasePath(shell: Shell): string {
@@ -107,11 +115,15 @@ function kubectlVersionPath(shell: Shell, serverVersion: string): string | undef
     return path.join(getBasePath(shell), serverVersion, binPath);
 }
 
-async function ensureCacheIsForCurrentKubeconfig(isAllowed: () => boolean): Promise<void> {
+async function ensureCacheIsForCurrentKubeconfig(): Promise<void> {
     const kubeconfigHashText = await getKubeconfigPathHash();
+    if (!kubeconfigHashText) {
+        AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: undefined, versions: {} });
+        return;
+    }
     const cacheKubeconfigHashText = (await AUTO_VERSION_CACHE.get()).derivedFromKubeconfig;
-    if (isAllowed() && (!kubeconfigHashText || kubeconfigHashText !== cacheKubeconfigHashText)) {
-        await AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: kubeconfigHashText, versions: {} });
+    if (kubeconfigHashText !== cacheKubeconfigHashText) {
+        AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: kubeconfigHashText, versions: {} });
     }
 }
 
@@ -137,24 +149,21 @@ async function getKubeconfigPathHash(): Promise<string | undefined> {
     return kubeconfigHashText;
 }
 
-async function getServerVersion(kubectl: Kubectl, context: string, isAllowed: () => boolean): Promise<string | undefined> {
-    await ensureCacheIsForCurrentKubeconfig(isAllowed);
+async function getServerVersion(kubectl: Kubectl, context: string): Promise<string | undefined> {
+    await ensureCacheIsForCurrentKubeconfig();
     const cachedVersions = await AUTO_VERSION_CACHE.get();
-    if (!isAllowed()) {
-        return undefined;
-    }
     if (cachedVersions.versions[context]) {
         return cachedVersions.versions[context];
     }
-    const versionInfo = await kubectl.asJsonArgs<{ serverVersion?: { gitVersion: string } }>(['version', '-o', 'json']);
-    if (!isAllowed() || !succeeded(versionInfo)) {
+    const versionInfo = await kubectl.readJSON<any>('version -o json');
+    if (ExecResult.failed(versionInfo)) {
         return undefined;
     }
-    const serverVersion = versionInfo.result?.serverVersion?.gitVersion;
-    if (serverVersion) {
+    if (versionInfo.result && versionInfo.result.serverVersion) {
+        const serverVersion: string = versionInfo.result.serverVersion.gitVersion;
         cachedVersions.versions[context] = serverVersion;
         await AUTO_VERSION_CACHE.update(cachedVersions);
-        return isAllowed() ? serverVersion : undefined;
+        return serverVersion;
     }
     return undefined;
 }
@@ -163,19 +172,20 @@ function defaultClusterVersionCache(): ClusterVersionCache {
     return { derivedFromKubeconfig: undefined, versions: {} };
 }
 
-async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host, isAllowed: () => boolean): Promise<Kubectl | undefined> {
+async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host): Promise<LocalKubectl | undefined> {
     if (await naiveKubectl.ensurePresent({ silent: true })) {
-        return naiveKubectl;
+        const naivePath = getToolPath(host, shell, 'kubectl') || await findBinaryPath(shell, 'kubectl');
+        if (naivePath) {
+            return { kubectl: naiveKubectl, path: naivePath };
+        }
     }
 
-    if (!isAllowed()) {
-        return undefined;
-    }
     // There's no kubectl where we were hoping to find one. Is there one in
     // the autoversion directory?
-    const existingKubectl = findCachedKubectl(shell);
-    if (existingKubectl) {
-        return kubectlCreateOnBinary(host, fs, shell, existingKubectl);
+    const existingKubectls = getExistingAutoversionKubectls(shell);
+    if (existingKubectls.length > 0) {
+        const existingKubectl = existingKubectls[0];
+        return { kubectl: kubectlCreateOnBinary(host, fs, shell, existingKubectl), path: existingKubectl };
     }
 
     // Looks like we're going to have to download one
@@ -191,16 +201,20 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
         return undefined;
     }
 
-    return kubectlCreateOnBinary(host, fs, shell, installedToolPath);
+    return { kubectl: kubectlCreateOnBinary(host, fs, shell, installedToolPath), path: installedToolPath };
 }
 
-export function findCachedKubectl(shell: Shell): string | undefined {
+// TODO: would be nice to make this async
+function getExistingAutoversionKubectls(shell: Shell): string[] {
     const baseFolder = getBasePath(shell);
+    const downloadedFolders = fs.dirSync(baseFolder)
+                                .map((p) => path.join(baseFolder, p))
+                                .filter((p) => fs.statSync(p).isDirectory);
     const binName = formatBin('kubectl', shell.platform());
-    if (!binName || !path.isAbsolute(baseFolder) || !fs.existsSync(baseFolder)) {
-        return undefined;
+    if (!binName) {
+        return [];
     }
-    return fs.dirSync(baseFolder)
-        .map((entry) => path.join(baseFolder, entry, binName))
-        .find((candidate) => fs.existsSync(candidate));
+    const kubectls = downloadedFolders.map((f) => path.join(f, binName)).filter((p) => fs.existsSync(p));
+    return kubectls;
+
 }

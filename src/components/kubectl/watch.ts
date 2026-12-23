@@ -1,15 +1,18 @@
 import * as kubernetes from '@kubernetes/client-node';
 import { loadKubeconfig } from './kubeconfig';
 
-interface Watch {
-    readonly request: AbortController;
-    readonly id: symbol;
+interface InactiveWatch {
+    readonly active: false;
 }
+interface ActiveWatch {
+    readonly active: true;
+    readonly request: AbortController;
+}
+type Watch = InactiveWatch | ActiveWatch;
 
 export class WatchManager {
     private static mng: WatchManager;
     private readonly watchers: Map<string, Watch> = new Map<string, Watch>();
-    private readonly starting = new Map<string, symbol>();
 
     public static instance() {
         if (!this.mng) {
@@ -19,58 +22,56 @@ export class WatchManager {
         return this.mng;
     }
 
-    public async addWatch(id: string, apiUri: string, params: any, callback: (phase: string, obj: any) => void, isAllowed: () => boolean): Promise<void> {
-        if (!id || !isAllowed() || this.starting.has(id) || this.watchers.has(id)) {
+    public async addWatch(id: string, apiUri: string, params: any, callback: (phase: string, obj: any) => void): Promise<void> {
+        if (!id) {
+            return;
+        }
+        if (this.watchers.has(id) && (this.watchers.get(id) as Watch).active) {
             return;
         }
 
-        const startup = Symbol();
-        this.starting.set(id, startup);
-        try {
-            await this.startWatch(id, apiUri, params ?? {}, callback, startup, isAllowed);
-        } finally {
-            if (this.starting.get(id) === startup) {
-                this.starting.delete(id);
-            }
-        }
-    }
-
-    private async startWatch(id: string, apiUri: string, params: any, callback: (phase: string, obj: any) => void,
-        startup: symbol, isAllowed: () => boolean): Promise<void> {
-        const canStart = () => isAllowed() && this.starting.get(id) === startup;
-        const isCurrent = () => isAllowed() && this.watchers.get(id)?.id === startup;
         const kc = await loadKubeconfig();
-        if (!canStart()) {
-            return;
-        }
         const kcWatch = new kubernetes.Watch(kc);
-        const restartWatchOnConnectionError = (err: NodeJS.ErrnoException | null) => {
-            if (isCurrent() && (err?.code === 'ECONNRESET' || err?.name === 'ECONNRESET')) {
-                this.removeWatch(id);
-                this.addWatch(id, apiUri, params, callback, isAllowed);
-            }
-        };
-        const req: AbortController = await kcWatch.watch(apiUri, params, (phase, obj) => {
-            if (canStart() || isCurrent()) {
-                callback(phase, obj);
-            }
-        }, restartWatchOnConnectionError);
-        if (!canStart()) {
-            req.abort();
-            return;
+        const restartWatchOnConnectionError = (err: any) => {
+                    // Error: read ECONNRESET
+                    // at TLSWrap.onStreamRead (internal/stream_base_commons.js:183:27)
+                    if (err &&
+                        (err as Error).name === "ECONNRESET") {
+                        this.removeWatch(id);
+                        this.addWatch(id, apiUri, params, callback);
+                    }
+                };
+        if (!params) {
+            params = {};
         }
-        this.watchers.set(id, { request: req, id: startup });
+        const req: AbortController = await kcWatch.watch(apiUri, params, callback, restartWatchOnConnectionError);
+        this.watchers.set(id, { active: true, request: req } );
     }
 
     public removeWatch(id: string) {
-        this.starting.delete(id);
+        if (!id || !this.watchers.has(id)) {
+            return;
+        }
+        if (this.watchers.has(id) && !(this.watchers.get(id) as Watch).active) {
+            return;
+        }
         const watcher = this.watchers.get(id);
-        this.watchers.delete(id);
-        watcher?.request.abort();
+        if (watcher && watcher.active) {
+            watcher.request.abort();
+        }
+        this.watchers.set(id, { active: false });
     }
 
-    public clear(): void {
-        this.starting.clear();
-        this.watchers.forEach((_value, id) => this.removeWatch(id));
+    public clear() {
+        if (this.watchers && this.watchers.size > 0) {
+            this.watchers.forEach((_value, key, _map) => {
+                this.removeWatch(key);
+            });
+            this.watchers.clear();
+        }
+    }
+
+    public existsWatch(id: string) {
+        return id && this.watchers.has(id);
     }
 }

@@ -109,9 +109,9 @@ function findNativeBinaryPath(shell: Shell, binName: string): string | undefined
     return undefined;
 }
 
-export function isFullyQualifiedPathEntry(entry: string, windows: boolean): boolean {
+function isFullyQualifiedPathEntry(entry: string, windows: boolean): boolean {
     if (!windows) {
-        return path.posix.isAbsolute(entry);
+        return path.isAbsolute(entry);
     }
     const normalised = entry.replace(/\//g, '\\');
     if (normalised.startsWith('\\\\?\\') || normalised.startsWith('\\\\.\\')) {

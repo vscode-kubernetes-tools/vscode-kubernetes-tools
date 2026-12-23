@@ -1,17 +1,21 @@
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
+import { KubeConfig } from '@kubernetes/client-node';
 import {
     OPEN_SETTING_ACTION, SWITCH_ACTION, showClusterConnectionNotice
 } from '../../../../src/components/clusteraccess/cluster-connection-notice';
 import * as config from '../../../../src/components/config/config';
-import * as kubectlModule from '../../../../src/kubectl';
+import * as kubeconfig from '../../../../src/components/kubectl/kubeconfig';
 
-function kubeconfigWithUser(user: object): string {
-    return JSON.stringify({
+function kubeconfigWithUser(user: object): KubeConfig {
+    const result = new KubeConfig();
+    result.loadFromString(JSON.stringify({
         'current-context': 'dev',
+        clusters: [{ name: 'dev-cluster', cluster: { server: 'https://dev.example' } }],
         contexts: [{ name: 'dev', context: { cluster: 'dev-cluster', user: 'dev-user' } }],
         users: [{ name: 'dev-user', user }],
-    });
+    }));
+    return result;
 }
 
 const EXEC_USER = { exec: { command: 'kubelogin', args: ['get-token'] } };
@@ -21,14 +25,10 @@ suite('On-demand cluster connection: one-time notice', () => {
     let sandbox: sinon.SinonSandbox;
     let state: Map<string, unknown>;
     let context: vscode.ExtensionContext;
-    let kubectl: { invokeCommandArgs: sinon.SinonStub; dispose: sinon.SinonStub };
+    let loadKubeconfig: sinon.SinonStub;
     let info: sinon.SinonStub;
     let setOnDemand: sinon.SinonStub;
     let executeCommand: sinon.SinonStub;
-
-    function readsKubeconfig(stdout: string): void {
-        kubectl.invokeCommandArgs.resolves({ resultKind: 'exec-succeeded', stdout, stderr: '', command: 'kubectl config view' });
-    }
 
     async function run(): Promise<void> {
         await showClusterConnectionNotice(context);
@@ -44,8 +44,7 @@ suite('On-demand cluster connection: one-time notice', () => {
                 setKeysForSync: sandbox.stub(),
             },
         } as unknown as vscode.ExtensionContext;
-        kubectl = { invokeCommandArgs: sandbox.stub(), dispose: sandbox.stub() };
-        sandbox.stub(kubectlModule, 'createLocal').returns(kubectl as unknown as kubectlModule.Kubectl);
+        loadKubeconfig = sandbox.stub(kubeconfig, 'loadKubeconfig');
         info = sandbox.stub(vscode.window, 'showInformationMessage').resolves(undefined);
         setOnDemand = sandbox.stub(config, 'setOnDemandClusterConnection').resolves();
         executeCommand = sandbox.stub(vscode.commands, 'executeCommand').resolves();
@@ -54,19 +53,18 @@ suite('On-demand cluster connection: one-time notice', () => {
     teardown(() => sandbox.restore());
 
     test('shows once when the current context signs in with a credential plugin', async () => {
-        readsKubeconfig(kubeconfigWithUser(EXEC_USER));
+        loadKubeconfig.resolves(kubeconfigWithUser(EXEC_USER));
 
         await run();
         await run();
 
-        sinon.assert.calledOnceWithExactly(kubectl.invokeCommandArgs, ['config', 'view', '-o', 'json']);
-        sinon.assert.calledOnce(kubectl.dispose);
+        sinon.assert.calledOnce(loadKubeconfig);
         sinon.assert.calledOnceWithExactly(info, sinon.match.string, SWITCH_ACTION, OPEN_SETTING_ACTION);
         sinon.assert.notCalled(context.globalState.setKeysForSync as sinon.SinonStub);
     });
 
     test('switches to on-demand when chosen', async () => {
-        readsKubeconfig(kubeconfigWithUser(EXEC_USER));
+        loadKubeconfig.resolves(kubeconfigWithUser(EXEC_USER));
         info.resolves(SWITCH_ACTION);
 
         await run();
@@ -76,7 +74,7 @@ suite('On-demand cluster connection: one-time notice', () => {
     });
 
     test('opens the setting when chosen', async () => {
-        readsKubeconfig(kubeconfigWithUser(EXEC_USER));
+        loadKubeconfig.resolves(kubeconfigWithUser(EXEC_USER));
         info.resolves(OPEN_SETTING_ACTION);
 
         await run();
@@ -86,11 +84,11 @@ suite('On-demand cluster connection: one-time notice', () => {
     });
 
     test('still offers the notice after switching from token to exec authentication', async () => {
-        readsKubeconfig(kubeconfigWithUser(TOKEN_USER));
+        loadKubeconfig.resolves(kubeconfigWithUser(TOKEN_USER));
 
         await run();
         sinon.assert.notCalled(info);
-        readsKubeconfig(kubeconfigWithUser(EXEC_USER));
+        loadKubeconfig.resolves(kubeconfigWithUser(EXEC_USER));
         await run();
         sinon.assert.calledOnce(info);
     });
@@ -100,18 +98,16 @@ suite('On-demand cluster connection: one-time notice', () => {
 
         await run();
 
-        sinon.assert.notCalled(kubectl.invokeCommandArgs);
+        sinon.assert.notCalled(loadKubeconfig);
         sinon.assert.notCalled(info);
     });
 
     test('checks again next time if the kubeconfig cannot be read', async () => {
-        kubectl.invokeCommandArgs.resolves({ resultKind: 'exec-errored', code: 1, stdout: '', stderr: 'no kubeconfig', command: 'kubectl config view' });
-
+        loadKubeconfig.rejects(new Error('unreadable'));
+        await run().catch(() => undefined);
+        loadKubeconfig.resolves(kubeconfigWithUser(EXEC_USER));
         await run();
-        readsKubeconfig(kubeconfigWithUser(EXEC_USER));
-        await run();
 
-        sinon.assert.calledTwice(kubectl.invokeCommandArgs);
         sinon.assert.calledOnce(info);
     });
 });

@@ -60,7 +60,7 @@ export interface ProcessTerminalOptions {
 }
 
 export interface ProcessTerminalExecution {
-    readonly completed: Promise<number | undefined>;
+    readonly completed: Promise<void>;
     terminate(): void;
 }
 
@@ -127,7 +127,6 @@ function createTerminal(name?: string, shellPath?: string, shellArgs?: string[],
 export interface ProcessTerminalLaunch {
     readonly terminalOptions: vscode.TerminalOptions;
     readonly started: Promise<void>;
-    readonly completed: Promise<number | undefined>;
     dispose(): void;
 }
 
@@ -139,9 +138,6 @@ export async function createProcessTerminalLaunch(options: ProcessTerminalOption
     const token = crypto.randomBytes(32).toString('base64url');
     const tokenBuffer = Buffer.from(token, 'utf8');
     const sockets = new Set<net.Socket>();
-    let runner: net.Socket | undefined;
-    let resolveCompleted!: (code?: number) => void;
-    const completed = new Promise<number | undefined>((resolve) => { resolveCompleted = resolve; });
     let resolveStarted!: () => void;
     let rejectStarted!: (error: Error) => void;
     let settled = false;
@@ -154,52 +150,43 @@ export async function createProcessTerminalLaunch(options: ProcessTerminalOption
     });
     const server = net.createServer((socket) => {
         sockets.add(socket);
-        let received = Buffer.alloc(0);
+        let authenticated = false;
+        let authentication = Buffer.alloc(0);
         socket.setTimeout(5000, () => socket.destroy(new Error('Process terminal authentication timed out.')));
         socket.on('data', (chunk: Buffer) => {
-            if (disposed) {
+            if (authenticated || disposed) {
                 return;
             }
-            received = Buffer.concat([received, chunk]);
-            // The runner sends the child's signed 32-bit exit code before keeping the terminal open.
-            if (socket === runner) {
-                if (received.length >= 4) {
-                    resolveCompleted(received.length === 4 ? received.readInt32BE() : undefined);
-                    socket.end();
-                }
-                return;
-            }
-            const newline = received.indexOf(0x0a);
+            authentication = Buffer.concat([authentication, chunk]);
+            const newline = authentication.indexOf(0x0a);
             if (newline < 0) {
-                if (received.length > tokenBuffer.length) {
+                if (authentication.length > tokenBuffer.length) {
                     socket.destroy();
                 }
                 return;
             }
-            const supplied = received.subarray(0, newline);
-            if (newline !== received.length - 1 || supplied.length !== tokenBuffer.length ||
+            const supplied = authentication.subarray(0, newline);
+            if (newline !== authentication.length - 1 || supplied.length !== tokenBuffer.length ||
                 !crypto.timingSafeEqual(supplied, tokenBuffer)) {
                 socket.destroy();
                 return;
             }
-            runner = socket;
-            received = Buffer.alloc(0);
-            socket.setTimeout(0);
+            authenticated = true;
             const header = Buffer.allocUnsafe(4);
             header.writeUInt32BE(payload.length);
-            socket.write(Buffer.concat([header, payload]));
+            socket.end(Buffer.concat([header, payload]));
             sockets.delete(socket);
             succeed();
         });
         socket.on('error', (error) => {
-            if (socket === runner && !disposed) {
-                console.error('Process terminal connection failed:', error);
+            if (authenticated) {
+                fail(error);
             }
         });
         socket.on('close', () => {
             sockets.delete(socket);
-            if (socket === runner) {
-                resolveCompleted();
+            if (authenticated && !settled) {
+                fail(new Error('The process terminal payload connection closed early.'));
             }
         });
     });
@@ -262,11 +249,8 @@ export async function createProcessTerminalLaunch(options: ProcessTerminalOption
             isTransient: true,
         },
         started,
-        completed,
         dispose: () => {
             disposed = true;
-            runner?.destroy();
-            resolveCompleted();
             fail(new Error('The process terminal was disposed before startup.'));
             closeTransport();
         },
@@ -285,17 +269,25 @@ async function runProcessInTerminal(options: ProcessTerminalOptions, signal?: Ab
     }
     let terminal: vscode.Terminal | undefined;
     let closeListener: vscode.Disposable | undefined;
-    const cleanup = () => {
+    let resolveCompleted!: () => void;
+    let settled = false;
+    const completed = new Promise<void>((resolve) => { resolveCompleted = resolve; });
+    const complete = () => {
         closeListener?.dispose();
         closeListener = undefined;
         signal?.removeEventListener('abort', terminate);
         launch.dispose();
+        if (settled) {
+            return;
+        }
+        settled = true;
+        resolveCompleted();
     };
     const terminate = () => {
         try {
             terminal?.dispose();
         } finally {
-            cleanup();
+            complete();
         }
     };
     signal?.addEventListener('abort', terminate, { once: true });
@@ -306,7 +298,7 @@ async function runProcessInTerminal(options: ProcessTerminalOptions, signal?: Ab
         terminal = vscode.window.createTerminal(launch.terminalOptions);
         closeListener = vscode.window.onDidCloseTerminal((closedTerminal) => {
             if (closedTerminal === terminal) {
-                cleanup();
+                complete();
             }
         });
         if (signal?.aborted) {
@@ -318,7 +310,7 @@ async function runProcessInTerminal(options: ProcessTerminalOptions, signal?: Ab
             throw new Error('Process terminal launch cancelled.');
         }
         return {
-            completed: launch.completed.finally(cleanup),
+            completed,
             terminate,
         };
     } catch (error) {
@@ -386,7 +378,7 @@ const PROCESS_TERMINAL_RUNNER = [
     'let exitAfterChild=false;',
     'let cleanupTimer;',
     'const signalGroup=(signal)=>{if(!group)return false;try{process.kill(-group,signal);return true;}catch(error){if(error.code==="ESRCH")return false;fail(error);return false;}};',
-    'const complete=()=>{if(finished||!childClosed||!cleanupDone)return;finished=true;const status=Buffer.alloc(4);status.writeInt32BE(failed?1:(process.exitCode??1));socket.end(status);if(!exitAfterChild&&persist&&process.stdin.isTTY&&process.stdout.isTTY)process.stdin.resume();};',
+    'const complete=()=>{if(finished||!childClosed||!cleanupDone)return;finished=true;if(exitAfterChild||!persist)process.exit();else if(process.stdin.isTTY&&process.stdout.isTTY)process.stdin.resume();};',
     'let cleanupSignal;const cleanGroup=(signal)=>{cleanupSignal||=signal;if(cleaning||!group)return;cleaning=true;if(!signalGroup(cleanupSignal))child.kill("SIGKILL");cleanupTimer=setTimeout(()=>{if(!childClosed&&!signalGroup("SIGKILL"))child.kill("SIGKILL");},persist?4000:250);};',
     'const forward=(signal,exit)=>{exitAfterChild||=exit;if(finished){if(exit)process.exit();return;}if(!child){cancelled=true;process.exit();return;}if(!persist){if(child.exitCode===null&&child.signalCode===null){child.kill(signal);const timer=setTimeout(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill("SIGKILL");},2000);timer.unref();}return;}cleanGroup(signal);};',
     'process.on("SIGINT",()=>forward("SIGINT",false));',
@@ -398,7 +390,7 @@ const PROCESS_TERMINAL_RUNNER = [
     'const socket=net.createConnection({host:"127.0.0.1",port:connection.port});',
     'socket.setTimeout(10000,()=>socket.destroy(new Error("Process terminal payload timed out.")));',
     'socket.once("connect",()=>socket.write(token+"\\n"));',
-    'socket.on("data",(chunk)=>{received=Buffer.concat([received,chunk]);if(expected===undefined&&received.length>=4){expected=received.readUInt32BE(0);if(expected>16*1024*1024){socket.destroy(new Error("Process terminal payload was too large."));return;}}if(expected!==undefined&&received.length>=expected+4){const body=received.subarray(4,expected+4);socket.removeAllListeners("data");socket.setTimeout(0);try{start(JSON.parse(body.toString("utf8")));}catch(error){fail(error);socket.destroy();}}});',
+    'socket.on("data",(chunk)=>{received=Buffer.concat([received,chunk]);if(expected===undefined&&received.length>=4){expected=received.readUInt32BE(0);if(expected>16*1024*1024){socket.destroy(new Error("Process terminal payload was too large."));return;}}if(expected!==undefined&&received.length>=expected+4){const body=received.subarray(4,expected+4);socket.removeAllListeners();socket.end();try{start(JSON.parse(body.toString("utf8")));}catch(error){fail(error);}}});',
     'socket.once("error",fail);',
 ].join('');
 
@@ -441,9 +433,9 @@ const WINDOWS_PROCESS_TERMINAL_RUNNER = [
     String.raw`function Quote-Argument([string]$Value){if($Value.Length -gt 0 -and $Value -notmatch '[\s"]'){return $Value};$builder=New-Object System.Text.StringBuilder;[void]$builder.Append('"');$slashes=0;foreach($character in $Value.ToCharArray()){if($character -eq '\'){$slashes++;continue};if($character -eq '"'){[void]$builder.Append(('\' * ($slashes*2+1)));[void]$builder.Append('"');$slashes=0;continue};if($slashes){[void]$builder.Append(('\' * $slashes));$slashes=0};[void]$builder.Append($character)};if($slashes){[void]$builder.Append(('\' * ($slashes*2)))};[void]$builder.Append('"');return $builder.ToString()}`,
     '$port=[int]$env:VSCODE_KUBERNETES_PROCESS_PORT;$token=$env:VSCODE_KUBERNETES_PROCESS_TOKEN;$persist=$env:VSCODE_KUBERNETES_PROCESS_PERSIST -eq "1";Remove-Item Env:VSCODE_KUBERNETES_PROCESS_PORT,Env:VSCODE_KUBERNETES_PROCESS_TOKEN,Env:VSCODE_KUBERNETES_PROCESS_PERSIST -ErrorAction SilentlyContinue',
     '$client=New-Object System.Net.Sockets.TcpClient;$client.Connect("127.0.0.1",$port);$stream=$client.GetStream();$authentication=[System.Text.Encoding]::UTF8.GetBytes($token+"`n");$stream.Write($authentication,0,$authentication.Length)',
-    '$header=New-Object byte[] 4;Read-Exactly $stream $header;$length=[System.Net.IPAddress]::NetworkToHostOrder([System.BitConverter]::ToInt32($header,0));if($length -lt 0 -or $length -gt 16777216){throw "Process terminal payload was too large."};$body=New-Object byte[] $length;Read-Exactly $stream $body;$payload=ConvertFrom-Json ([System.Text.Encoding]::UTF8.GetString($body))',
+    '$header=New-Object byte[] 4;Read-Exactly $stream $header;$length=[System.Net.IPAddress]::NetworkToHostOrder([System.BitConverter]::ToInt32($header,0));if($length -lt 0 -or $length -gt 16777216){throw "Process terminal payload was too large."};$body=New-Object byte[] $length;Read-Exactly $stream $body;$client.Dispose();$payload=ConvertFrom-Json ([System.Text.Encoding]::UTF8.GetString($body))',
     '$start=New-Object System.Diagnostics.ProcessStartInfo;$start.FileName=[string]$payload.executable;$start.Arguments=(($payload.args|ForEach-Object { Quote-Argument ([string]$_) }) -join " ");$start.WorkingDirectory=[string]$payload.cwd;$start.UseShellExecute=$false;$start.CreateNoWindow=$false;$start.EnvironmentVariables.Clear();$payload.env.PSObject.Properties|ForEach-Object {$start.EnvironmentVariables[$_.Name]=[string]$_.Value}',
-    '$exitCode=[ProcessTerminalConsole]::Run($start,$persist);$stream.Write([BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder($exitCode)),0,4);$client.Dispose();if(-not $persist){exit $exitCode};while($true){Start-Sleep -Seconds 3600}',
+    '$exitCode=[ProcessTerminalConsole]::Run($start,$persist);if(-not $persist){exit $exitCode};while($true){Start-Sleep -Seconds 3600}',
 ].join(';');
 
 const WINDOWS_PROCESS_TERMINAL_ENVIRONMENT = /^(?:ALLUSERSPROFILE|APPDATA|CommonProgramFiles(?:\(x86\)|\(Arm\))?|CommonProgramW6432|COMPUTERNAME|DriverData|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|LOGONSERVER|NUMBER_OF_PROCESSORS|OS|PROCESSOR_(?:ARCHITECTURE|ARCHITEW6432|IDENTIFIER|LEVEL|REVISION)|ProgramData|ProgramFiles(?:\(x86\)|\(Arm\))?|ProgramW6432|PUBLIC|SESSIONNAME|SystemDrive|TEMP|TMP|USERDNSDOMAIN|USERNAME|USERDOMAIN(?:_ROAMINGPROFILE)?|USERPROFILE)$/i;

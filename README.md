@@ -98,9 +98,14 @@ If you want to skip TLS verification for a particular cluster, you can edit your
 
 By default, the extension connects to your current cluster in the background as soon as it loads (when you open a YAML or Helm file). It does this to load YAML schemas for the cluster, check for recommended extensions, and record the cluster type for telemetry. If your kubeconfig signs in through a credential plugin such as `kubelogin`, each of these connections can start a sign-in.
 
-Set `vscode-kubernetes.cluster-connection` to `on-demand` to delay background work until you select **Connect to cluster** in the Clusters view or a Kubernetes command successfully queries the cluster. Local kubeconfig changes and cancelled commands do not connect. Until you connect, the public kubectl and Helm APIs return `undefined` instead of launching processes. YAML files use the built-in schema and keep it until you reopen them.
+Set `vscode-kubernetes.cluster-connection` to `on-demand` to hold that work until you select **Connect to cluster** in the Clusters view. Connecting sends a single request first, and background work starts only if it succeeds. The window then stays connected, including after you switch contexts, until it is closed or reloaded. Switching to `on-demand` takes effect after the window reloads.
 
-While disconnected, the Clusters view lists local contexts alongside a **Connect to cluster** item (including when already visible on startup), and resource lists and watches wait until you connect. Restored Kubernetes resource or Helm release tabs can still connect to load their contents. Local kubeconfig reads can still use an installed or cached `kubectl` without contacting the cluster to infer its version.
+Until you connect:
+
+* The Clusters view lists your local contexts and a **Connect to cluster** item, without loading resources.
+* YAML files use the built-in schema. Files already open keep it until you reopen them.
+* The kubectl and Helm APIs offered to other extensions return `undefined` instead of launching processes.
+* Commands you run yourself still contact the cluster, but do not start background work. Restored Kubernetes resource or Helm release tabs also still load their contents.
 
 ## Commands and features
 
