@@ -120,9 +120,9 @@
 							"captures": {"0": {"patterns": [{"include": "#strings"}]}}
 						},
 						{
-							"match": "`[^`]*`",
-							"name": "entity.name.function.template.helm",
-							"captures": {"0": {"patterns": [{"include": "#raw-strings"}]}}
+							"begin": "`",
+							"end": "`",
+							"name": "entity.name.function.template.helm string.quoted.raw.helm"
 						}
 					]
 				},

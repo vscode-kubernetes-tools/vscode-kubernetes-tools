@@ -183,6 +183,15 @@ after: value`;
             assert.ok(scopes[1][text.split('\n')[1].indexOf('chart')].includes('entity.name.function.template.helm'));
             assertActionsHighlighted(text);
             assert.ok(scopes[2][0].includes('entity.name.tag.yaml'));
+            const split = 'a: {{ include `chart\nlabels` . }}\nb: value';
+            const splitScopes = scopesAt(split);
+            for (const [line, column] of [[0, split.indexOf('chart')], [1, 0]]) {
+                assert.ok(splitScopes[line][column].includes('entity.name.function.template.helm'), 'a raw name can span lines');
+                assert.ok(splitScopes[line][column].includes('string.quoted.raw.helm'));
+            }
+            assert.ok(!splitScopes[1]['labels` '.length].includes('string.quoted.raw.helm'), 'the raw name closes at its backtick');
+            assert.ok(splitScopes[2][0].includes('entity.name.tag.yaml'));
+            assert.ok(!splitScopes[2][0].includes(ACTION));
             const dynamic = '{{ include $name . }}';
             assert.ok(!scopeOf(dynamic, '$name').includes('entity.name.function.template.helm'), 'a variable is not a literal name');
             assert.ok(scopeOf(dynamic, '$name').includes('variable.other.userVariable'));
