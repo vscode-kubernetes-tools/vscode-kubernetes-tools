@@ -111,7 +111,7 @@
 			"patterns": [
 				{
 					"begin": "\\b(define|template|block|include)\\b",
-					"beginCaptures": {"1": {"name": "keyword.control.template.helm"}},
+					"beginCaptures": {"1": {"name": "keyword.control.helm.template"}},
 					"end": "(?<=[\"`])|(?=[^\\s\"`])",
 					"patterns": [
 						{

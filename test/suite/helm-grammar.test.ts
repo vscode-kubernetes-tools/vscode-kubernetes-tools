@@ -177,7 +177,7 @@ after: value`;
         test("named templates stay keyword.control, with their own sub-scope and their name tagged", () => {
             const line = '{{ include "chart.labels" . }}{{ define "chart.name" }}{{ template "x" . }}{{ block "y" . }}{{ end }}';
             for (const word of ['include', 'define', 'template', 'block']) {
-                assert.ok(scopeOf(line, word).includes('keyword.control.template.helm'), word);
+                assert.ok(scopeOf(line, word).includes('keyword.control.helm.template'), word);
             }
             const name = scopeOf(line, 'chart.labels');
             assert.ok(name.includes('entity.name.function.template.helm'));
