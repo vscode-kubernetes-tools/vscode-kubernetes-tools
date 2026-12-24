@@ -39,9 +39,15 @@ suite('Process security', () => {
         try {
             spawnCommand({ executable: 'C:\\Tools\\kubectl.exe', args: [], env: { SystemRoot: 'C:\\Windows' } }, true);
             const cleanup = terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+            let completed = false;
+            void cleanup.then(() => { completed = true; });
             terminator.emit('close', 0);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            assert.strictEqual(completed, false, 'taskkill completion must not substitute for target exit');
+            child.emit('exit', 1, null);
             await cleanup;
             await terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+            assert.strictEqual(child.listenerCount('exit'), 0);
 
             assert.strictEqual(spawn.firstCall.args[2]?.detached, undefined);
             assert.strictEqual(spawn.secondCall.args[0], 'C:\\Windows\\System32\\taskkill.exe');
@@ -58,6 +64,36 @@ suite('Process security', () => {
             sandbox.restore();
         }
     });
+
+    for (const exited of [true, false]) {
+        test(`Windows cleanup ${exited ? 'accepts an already observed target exit' : 'bounds the wait for a missing target exit'}`, async () => {
+            const sandbox = sinon.createSandbox();
+            const clock = sandbox.useFakeTimers();
+            const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null as number | null, signalCode: null, kill: sandbox.stub() });
+            const terminator = Object.assign(new EventEmitter(), { kill: sandbox.stub() });
+            sandbox.stub(process, 'platform').value('win32');
+            const spawn = sandbox.stub(childProcesses, 'spawn');
+            spawn.onFirstCall().returns(child as unknown as childProcesses.ChildProcess);
+            spawn.onSecondCall().returns(terminator as unknown as childProcesses.ChildProcess);
+            try {
+                spawnCommand({ executable: 'C:\\Tools\\kubectl.exe', args: [], env: { SystemRoot: 'C:\\Windows' } }, true);
+                const cleanup = terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+                if (exited) {
+                    child.exitCode = 1;
+                    child.emit('exit', 1, null);
+                }
+                const checked = exited ? cleanup : assert.rejects(cleanup, /Timed out waiting for the Windows process/);
+                terminator.emit('close', 0);
+                await clock.tickAsync(5000);
+                await checked;
+                assert.strictEqual(child.listenerCount('exit'), 0);
+                sinon.assert.notCalled(child.kill);
+                sinon.assert.calledTwice(spawn);
+            } finally {
+                sandbox.restore();
+            }
+        });
+    }
 
     test('passes hostile values as exact arguments without a shell', async () => {
         const values = [

@@ -127,7 +127,8 @@ async function terminateWindowsTree(child: ChildProcess, pid: number, environmen
             settled = true;
             clearTimeout(timer);
             if (!error) {
-                resolve();
+                // taskkill completion can arrive before Node observes the target's exit.
+                void waitForChildExit(child).then(resolve, reject);
                 return;
             }
             console.error(`Windows descendant cleanup is incomplete: ${error}`);
@@ -140,6 +141,24 @@ async function terminateWindowsTree(child: ChildProcess, pid: number, environmen
         timer.unref();
         terminator.once('error', (error) => finish(String(error)));
         terminator.once('close', (code) => finish(code === 0 ? undefined : `taskkill.exe exited with code ${String(code)}.`));
+    });
+}
+
+async function waitForChildExit(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+    }
+    await new Promise<void>((resolve, reject) => {
+        const onExit = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            child.off('exit', onExit);
+            reject(new Error('Timed out waiting for the Windows process to exit after taskkill.'));
+        }, 5000);
+        timer.unref();
+        child.once('exit', onExit);
     });
 }
 
