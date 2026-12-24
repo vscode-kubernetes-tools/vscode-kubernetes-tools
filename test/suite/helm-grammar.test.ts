@@ -124,6 +124,17 @@ image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.App
         assert.ok(scopesAt(junk)[0][junk.indexOf('junk')].includes('invalid.illegal.expected-comment-or-newline.yaml'));
     });
 
+    test("actions on a block scalar's header line", () => {
+        for (const header of ['| {{- .Values.x | nindent 4 }}', '|- {{ .Values.x }} # why', '>{{ .Values.x }}']) {
+            const text = `script: ${header}\n  echo hi\nnext: value`;
+            assertActionsHighlighted(text);
+            const scopes = scopesAt(text);
+            assert.ok(!scopes[0].some((s) => s.some((name) => name.startsWith('invalid.'))), `nothing in '${header}' is invalid`);
+            assert.ok(scopes[1][2].includes('string.unquoted.block.yaml'), 'the content is still a block scalar');
+            assert.ok(scopes[2][0].includes('entity.name.tag.yaml'), 'the next key keeps its scope');
+        }
+    });
+
     test("backtick raw strings keep braces inside them", () => {
         const text = 'alert: {{ `{{ $labels.instance }} is down` }}';
         const scopes = scopesAt(text);

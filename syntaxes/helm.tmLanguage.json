@@ -278,7 +278,7 @@
 							"include": "#yaml-comment"
 						},
 						{
-							"match": ".+",
+							"match": "\\S(?:(?!\\{\\{).)*",
 							"name": "invalid.illegal.expected-comment-or-newline.yaml"
 						}
 					]
