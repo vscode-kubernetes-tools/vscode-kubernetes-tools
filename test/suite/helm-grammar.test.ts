@@ -135,6 +135,28 @@ image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.App
         }
     });
 
+    test("an action that starts on a block scalar's header line can span lines", () => {
+        const text = `script: |- {{ printf "%s"
+  .Values.script | nindent 2 }} # why
+  echo hi
+  echo {{ .Values.x }}
+next: value`;
+        const lines = text.split('\n');
+        const scopes = scopesAt(text);
+        const close = lines[1].indexOf('}}') + 2;
+        for (let i = lines[0].indexOf('{{'); i < lines[0].length; i++) {
+            assert.ok(scopes[0][i].includes(ACTION), `header col ${i + 1}`);
+        }
+        for (let i = 0; i < close; i++) {
+            assert.ok(scopes[1][i].includes(ACTION), `continuation col ${i + 1}`);
+        }
+        assert.ok(!scopes[1][close].includes(ACTION), 'the action closes');
+        assert.ok(scopes[1][lines[1].indexOf('why')].includes('comment.line.number-sign.yaml'));
+        assert.ok(scopes[2][2].includes('string.unquoted.block.yaml'), 'the content is a block scalar');
+        assert.ok(scopes[3][lines[3].indexOf('{{')].includes(ACTION));
+        assert.ok(scopes[4][0].includes('entity.name.tag.yaml'), 'the next key keeps its scope');
+    });
+
     test("backtick raw strings keep braces inside them", () => {
         const text = 'alert: {{ `{{ $labels.instance }} is down` }}';
         const scopes = scopesAt(text);
