@@ -23,7 +23,8 @@ if (process.argv[3] === 'helper') {
     emitAfterLeaderExit();
     setInterval(() => {}, 1000);
 } else {
-    const groupLeader = execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim();
+    const groupLeader = process.platform === 'win32' ? String(process.ppid) :
+        execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim();
     const helper = spawn(process.execPath, [__filename, marker, 'helper', groupLeader], {
         env: process.env,
         stdio: ['ignore', 'inherit', 'inherit'],

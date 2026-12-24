@@ -7,7 +7,7 @@ import { terminateProcessTree } from '../../../process';
 import { PortForwardStatusBarManager } from '../../../components/kubectl/port-forward-ui';
 import { executeLegacyShellCommand } from '../legacy-shell';
 import { monitorForAuthPrompt } from '../../../shell';
-import { isSafeNamespace } from '../../../components/kubectl/resource-commands';
+import { isSafeNamespace, isSafeResourceType } from '../../../components/kubectl/resource-commands';
 import { isValidPodName } from '../../../components/kubectl/pod-commands';
 
 export function impl(kubectl: Kubectl, portForwardStatusBarManager: PortForwardStatusBarManager): KubectlV1 {
@@ -40,7 +40,7 @@ class KubectlV1Impl implements KubectlV1 {
     // TODO: move into core kubectl module
     // And/or convert to invokeBackground API and make portForward a wrapper over that
     async portForward(podName: string, podNamespace: string | undefined, localPort: number, remotePort: number, options: KubectlV1.PortForwardOptions): Promise<vscode.Disposable | undefined> {
-        if (!isValidPodName(podName) || (podNamespace !== undefined && podNamespace !== '' && !isSafeNamespace(podNamespace)) ||
+        if (!isValidForwardTarget(podName) || (podNamespace !== undefined && podNamespace !== '' && !isSafeNamespace(podNamespace)) ||
             !isValidLocalPort(localPort) || !isValidRemotePort(remotePort)) {
             return undefined;
         }
@@ -110,6 +110,12 @@ class KubectlV1Impl implements KubectlV1 {
 
         return undefined;
     }
+}
+
+function isValidForwardTarget(target: string): boolean {
+    const parts = target.split('/');
+    return parts.length === 1 ? isValidPodName(target) :
+        parts.length === 2 && isSafeResourceType(parts[0]) && isValidPodName(parts[1]);
 }
 
 function isValidLocalPort(port: number): boolean {

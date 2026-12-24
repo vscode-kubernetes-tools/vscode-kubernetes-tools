@@ -22,6 +22,8 @@ import type { FS } from '../../src/fs';
 import type { Host } from '../../src/host';
 import { Platform, Shell } from '../../src/shell';
 import { fs as extensionFs } from '../../src/fs';
+import * as downloads from '../../src/components/download/download';
+import * as installer from '../../src/components/installer/installer';
 
 suite('Kubectl v1 compatibility', () => {
     let sandbox: sinon.SinonSandbox;
@@ -81,12 +83,27 @@ suite('Kubectl v1 compatibility', () => {
             ['pod', 'default', -1, 80],
             ['pod', 'default', 9000, 0],
             ['pod', 'default', 9000, 65536],
+            ['pod/api/extra', 'default', 9000, 80],
+            ['--pod/api', 'default', 9000, 80],
+            ['svc/api;marker', 'default', 9000, 80],
+            ['svc/', 'default', 9000, 80],
         ] as const) {
             assert.strictEqual(await (api as KubectlV1).portForward(pod, namespace, local, remote), undefined);
         }
 
         sinon.assert.notCalled(spawnCommandArgs);
     });
+
+    for (const target of ['pod/api-0', 'svc/api', 'deployment/api']) {
+        test(`preserves the v1 resource target ${target} as one argument`, async () => {
+            const child = childProcess();
+            const spawnCommandArgs = sandbox.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
+            const result = impl({ spawnCommandArgs } as unknown as Kubectl, {} as PortForwardStatusBarManager).portForward(target, 'default', 8080, 80);
+            child.stdout.write('Forwarding from 127.0.0.1:8080 -> 80\n');
+            assert.ok(await result);
+            assert.deepStrictEqual(spawnCommandArgs.firstCall.args[0], ['port-forward', target, '8080:80', '--namespace', 'default']);
+        });
+    }
 
     test('reports startup failures without waiting for notification dismissal', async () => {
         const failure = {
@@ -370,6 +387,44 @@ suite('Kubectl v1 compatibility', () => {
         sinon.assert.calledTwice(invokeCommandArgs);
     });
 
+    for (const bootstrap of [false, true]) {
+        test(`cancels the ${bootstrap ? 'bootstrap installation' : 'version download'} waiter while shared work remains pending`, async () => {
+            sandbox.stub(config, 'getUseWsl').returns(false);
+            sandbox.stub(config, 'getActiveKubeconfig').returns('/missing/download-cancellation-config');
+            sandbox.stub(extensionFs, 'existsAsync').callsFake(async (filename) => filename.endsWith('autoversion'));
+            sandbox.stub(extensionFs, 'writeTextFile').resolves();
+            sandbox.stub(extensionFs, 'chmod').resolves();
+            sandbox.stub(extensionFs, 'dirSync').returns([]);
+            let finishDownload!: (result: any) => void;
+            let downloadStarted!: () => void;
+            const started = new Promise<void>((resolve) => { downloadStarted = resolve; });
+            const shared = new Promise<any>((resolve) => { finishDownload = resolve; });
+            const begin = () => { downloadStarted(); return shared; };
+            if (bootstrap) { sandbox.stub(installer, 'installKubectl').callsFake(begin); }
+            else { sandbox.stub(downloads, 'once').callsFake(begin); }
+            const controller = new AbortController();
+            const kubectl = {
+                ensurePresent: sandbox.stub().resolves(!bootstrap),
+                invokeCommandArgs: sandbox.stub().callsFake(async (args) => ({
+                    resultKind: 'exec-succeeded',
+                    stdout: JSON.stringify(args[0] === 'version' ? { serverVersion: { gitVersion: 'v1.30.0' } } : {
+                        'current-context': 'download-test',
+                        contexts: [{ name: 'download-test', context: { cluster: 'cluster', user: 'user' } }],
+                    }),
+                })),
+            } as unknown as Kubectl;
+            const host = { longRunning: async (_options: unknown, action: () => Promise<unknown>) => action() } as Host;
+            const inference = autoversion.ensureSuitableKubectl(kubectl, fakeShell(false), host, controller.signal);
+            const cancelled = assert.rejects(inference, /Command cancelled/);
+            await started;
+            controller.abort();
+            await cancelled; // No need to complete the transfer to close progress.
+            finishDownload({ succeeded: true, result: null });
+            assert.deepStrictEqual(await shared, { succeeded: true, result: null });
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        });
+    }
+
     test('shares the selected guest kubeconfig with WSL port-forward while preserving WSLENV', async () => {
         sandbox.stub(config, 'getUseWsl').returns(true);
         const child = childProcess();
@@ -513,7 +568,8 @@ suite('Kubectl v1 compatibility', () => {
         });
     }
 
-    test('terminates kubectl and its credential helper when Windows authentication is cancelled', async function () {
+    for (const leaderExitsFirst of [false, true]) {
+    test(`terminates the Windows credential helper ${leaderExitsFirst ? 'after kubectl exits first' : 'during authentication'}`, async function () {
         if (process.platform !== 'win32') {
             this.skip();
         }
@@ -533,7 +589,7 @@ suite('Kubectl v1 compatibility', () => {
             VSCODE_KUBERNETES_TEST_HELPER_MARKER: marker,
             VSCODE_KUBERNETES_TEST_LEADER_MARKER: leaderMarker,
             VSCODE_KUBERNETES_TEST_AUTH_MARKER: authentication,
-            VSCODE_KUBERNETES_TEST_TREE_MODE: 'authenticate',
+            VSCODE_KUBERNETES_TEST_TREE_MODE: leaderExitsFirst ? 'authenticate-exit' : 'authenticate',
         }, directory), process.execPath);
         const api = impl(kubectl, {} as PortForwardStatusBarManager);
         const result = api.portForward('api-0', 'default', 9000, 80);
@@ -544,7 +600,11 @@ suite('Kubectl v1 compatibility', () => {
             leaderPid = Number(fs.readFileSync(leaderMarker, 'utf8'));
             helperPid = Number(fs.readFileSync(marker, 'utf8'));
             assert.ok(leaderPid > 0 && helperPid > 0);
-            process.kill(leaderPid, 0);
+            if (leaderExitsFirst) {
+                await waitForProcessExit(leaderPid);
+            } else {
+                process.kill(leaderPid, 0);
+            }
             process.kill(helperPid, 0);
 
             cancellation.cancel();
@@ -563,6 +623,7 @@ suite('Kubectl v1 compatibility', () => {
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
+    }
 });
 
 function childProcess() {

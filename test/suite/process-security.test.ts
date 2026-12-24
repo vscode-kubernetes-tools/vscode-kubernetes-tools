@@ -28,72 +28,36 @@ suite('Process security', () => {
         }
     });
 
-    test('uses the pinned taskkill executable for owned Windows trees', async () => {
+    test('owns a Windows job supervisor and keeps target values out of launcher source', async () => {
         const sandbox = sinon.createSandbox();
         const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null, signalCode: null, kill: sandbox.stub() });
-        const terminator = Object.assign(new EventEmitter(), { kill: sandbox.stub() });
         sandbox.stub(process, 'platform').value('win32');
-        const spawn = sandbox.stub(childProcesses, 'spawn');
-        spawn.onFirstCall().returns(child as unknown as childProcesses.ChildProcess);
-        spawn.onSecondCall().returns(terminator as unknown as childProcesses.ChildProcess);
+        sandbox.stub(process, 'env').value({ SystemRoot: 'C:\\Windows' });
+        const spawn = sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
         try {
-            spawnCommand({ executable: 'C:\\Tools\\kubectl.exe', args: [], env: { SystemRoot: 'C:\\Windows' } }, true);
+            const args = ['$(marker); & hostile', 'quote"', 'trailing\\'];
+            spawnCommand({ executable: 'C:\\Tools\\kubectl.exe', args, env: { KUBECONFIG: 'selected' } }, true);
             const cleanup = terminateProcessTree(child as unknown as childProcesses.ChildProcess);
             let completed = false;
             void cleanup.then(() => { completed = true; });
-            terminator.emit('close', 0);
             await new Promise<void>((resolve) => setImmediate(resolve));
-            assert.strictEqual(completed, false, 'taskkill completion must not substitute for target exit');
-            child.emit('exit', 1, null);
+            assert.strictEqual(completed, false);
+            child.emit('close', 1, null);
             await cleanup;
             await terminateProcessTree(child as unknown as childProcesses.ChildProcess);
-            assert.strictEqual(child.listenerCount('exit'), 0);
-
-            assert.strictEqual(spawn.firstCall.args[2]?.detached, undefined);
-            assert.strictEqual(spawn.secondCall.args[0], 'C:\\Windows\\System32\\taskkill.exe');
-            assert.deepStrictEqual(spawn.secondCall.args[1], ['/PID', '424242', '/T', '/F']);
-            assert.deepStrictEqual(spawn.secondCall.args[2], {
-                env: { SystemRoot: 'C:\\Windows' },
-                shell: false,
-                stdio: 'ignore',
-                windowsHide: true,
-            });
-            sinon.assert.notCalled(child.kill);
-            sinon.assert.calledTwice(spawn);
+            assert.strictEqual(spawn.firstCall.args[0], 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+            const source = Buffer.from((spawn.firstCall.args[1] as string[])[4], 'base64').toString('utf16le');
+            assert.ok(!source.includes(args[0]));
+            const config = JSON.parse(Buffer.from(spawn.firstCall.args[2]!.env!.VSCODE_KUBERNETES_JOB_CONFIG_0!, 'base64').toString());
+            assert.deepStrictEqual(config.args, args);
+            assert.strictEqual(config.environment, 'KUBECONFIG=selected\0\0');
+            assert.strictEqual(spawn.firstCall.args[2]?.shell, false);
+            sinon.assert.calledOnce(child.kill);
+            sinon.assert.calledOnce(spawn);
         } finally {
             sandbox.restore();
         }
     });
-
-    for (const exited of [true, false]) {
-        test(`Windows cleanup ${exited ? 'accepts an already observed target exit' : 'bounds the wait for a missing target exit'}`, async () => {
-            const sandbox = sinon.createSandbox();
-            const clock = sandbox.useFakeTimers();
-            const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null as number | null, signalCode: null, kill: sandbox.stub() });
-            const terminator = Object.assign(new EventEmitter(), { kill: sandbox.stub() });
-            sandbox.stub(process, 'platform').value('win32');
-            const spawn = sandbox.stub(childProcesses, 'spawn');
-            spawn.onFirstCall().returns(child as unknown as childProcesses.ChildProcess);
-            spawn.onSecondCall().returns(terminator as unknown as childProcesses.ChildProcess);
-            try {
-                spawnCommand({ executable: 'C:\\Tools\\kubectl.exe', args: [], env: { SystemRoot: 'C:\\Windows' } }, true);
-                const cleanup = terminateProcessTree(child as unknown as childProcesses.ChildProcess);
-                if (exited) {
-                    child.exitCode = 1;
-                    child.emit('exit', 1, null);
-                }
-                const checked = exited ? cleanup : assert.rejects(cleanup, /Timed out waiting for the Windows process/);
-                terminator.emit('close', 0);
-                await clock.tickAsync(5000);
-                await checked;
-                assert.strictEqual(child.listenerCount('exit'), 0);
-                sinon.assert.notCalled(child.kill);
-                sinon.assert.calledTwice(spawn);
-            } finally {
-                sandbox.restore();
-            }
-        });
-    }
 
     test('passes hostile values as exact arguments without a shell', async () => {
         const values = [
@@ -161,6 +125,19 @@ suite('Process security', () => {
         }, input);
 
         assert.strictEqual(result.stdout, input);
+    });
+
+    test('preserves argv, stdin and environment through an owned launcher', async function () {
+        this.timeout(15000);
+        const args = ['space value', '', 'quote"and\\', 'trailing\\', '$(literal);&%PATH%'];
+        const input = 'stdin\n"$literal"';
+        const result = await executeCommand({
+            executable: process.execPath,
+            args: ['-e', 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>console.log(JSON.stringify({args:process.argv.slice(1),input:s,env:process.env.JOB_TEST_VALUE})))', '--', ...args],
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', JOB_TEST_VALUE: 'literal & value' },
+        }, input, undefined, new AbortController().signal);
+        assert.strictEqual(result.code, 0, result.stderr);
+        assert.deepStrictEqual(JSON.parse(result.stdout), { args, input, env: 'literal & value' });
     });
 
     test('preserves an executable alias through argv0', async () => {

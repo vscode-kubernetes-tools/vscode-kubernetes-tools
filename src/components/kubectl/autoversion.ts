@@ -16,6 +16,7 @@ import { mkdirp } from 'mkdirp';
 import { platformUrlString, formatBin, platformArch, vsKubernetesFolder } from '../installer/installationlayout';
 import * as installer from '../installer/installer';
 import { ExecResult } from '../../binutilplusplus';
+import { abortable } from '../../utils/abort';
 
 const AUTO_VERSION_CACHE_FILE = getCachePath(shell);  // TODO: awkward that we're using a hardwired shell here but parameterising it elsewhere
 const AUTO_VERSION_CACHE = new FileBacked<ClusterVersionCache>(fs, AUTO_VERSION_CACHE_FILE, defaultClusterVersionCache);
@@ -50,7 +51,7 @@ export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host
     }
     if (!(await gotKubectlVersion(shell, serverVersion))) {
         throwIfAborted(signal);
-        const downloaded = await downloadKubectlVersion(shell, host, serverVersion);
+        const downloaded = await abortable(downloadKubectlVersion(shell, host, serverVersion), signal);
         throwIfAborted(signal);
         if (!downloaded) {
             return undefined;
@@ -168,7 +169,7 @@ function defaultClusterVersionCache(): ClusterVersionCache {
 }
 
 async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host, signal?: AbortSignal): Promise<Kubectl | undefined> {
-    if (await naiveKubectl.ensurePresent({ silent: true })) {
+    if (await naiveKubectl.ensurePresent({ silent: true }, signal)) {
         throwIfAborted(signal);
         return naiveKubectl;
     }
@@ -183,9 +184,9 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
     }
 
     // Looks like we're going to have to download one
-    const installationResult = await host.longRunning({ title: 'Downloading default version of kubectl', operationKey: OPERATION_ID_DOWNLOAD_KC_FOR_BOOTSTRAP }, () =>
+    const installationResult = await abortable(host.longRunning({ title: 'Downloading default version of kubectl', operationKey: OPERATION_ID_DOWNLOAD_KC_FOR_BOOTSTRAP }, () =>
         installer.installKubectl(shell)
-    );
+    ), signal);
     throwIfAborted(signal);
     if (!installationResult.succeeded) {
         return undefined;

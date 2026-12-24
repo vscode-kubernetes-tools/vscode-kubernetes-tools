@@ -24,9 +24,10 @@ if (helperMode) {
         if (mode === 'exit') {
             process.exit(0);
         }
-        if (mode === 'authenticate') {
+        if (mode === 'authenticate' || mode === 'authenticate-exit') {
             process.stderr.write('Please visit this page in your browser: https://login.example.com/authorize\n', () => {
                 fs.writeFileSync(authenticationMarker, 'ready');
+                if (mode === 'authenticate-exit') { process.exit(0); }
             });
         }
     });

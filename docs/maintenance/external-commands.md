@@ -41,7 +41,7 @@ use the pinned system `wsl.exe` with `--exec` and individual guest arguments.
 
 The released Helm and kubectl v1 APIs accept one command string and historically
 support shell syntax. `src/api/implementation/legacy-shell.ts` is the only
-extension source allowed to invoke a shell. It starts a fixed `/bin/sh` or pinned
+extension source allowed to interpret caller-supplied shell syntax. It starts a fixed `/bin/sh` or pinned
 system `cmd.exe` with `shell: false`, isolates the extension-selected launcher
 prefix from caller command text, uses a fixed guest-shell bootstrap for WSL
 compatibility strings, rejects unsupported non-POSIX guest shells, and bounds
@@ -56,6 +56,16 @@ Fixed shell scripts remain where a shell is part of the required semantics:
   `${KUBECONFIG:-$HOME/.kube/config}` expression with no interpolated data.
 * The POSIX process-terminal guardian uses a fixed script and transfers the
   executable, argv, cwd, and environment over an authenticated loopback channel.
+* Owned Windows commands use the pinned system Windows PowerShell executable
+  to run the fixed Job Object launcher in `src/windows-process.ts`. Its C# code
+  calls `CreateProcessW` with an atomic job-list attribute and kill-on-close job
+  ownership. Target arguments and environment are JSON data in chunked environment
+  entries, never interpolated into PowerShell or C# source. Only the v1 adapter
+  requests verbatim Windows arguments for its existing single-pass `cmd.exe` boundary.
+  The supervisor retains the job until all descendants exit; terminating its
+  process handle closes the job even after the target has exited. This requires
+  Windows 10+ and Windows PowerShell with `Add-Type` permitted. Launcher failures
+  fail closed, without an uncontained process or PID-based fallback.
 * Explicit `sh -c` arguments sent after `kubectl exec --` run inside the remote
   container, not in a local host shell.
 

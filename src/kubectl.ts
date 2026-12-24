@@ -24,7 +24,7 @@ export interface Kubectl {
     asJsonArgs<T>(args: readonly string[]): Promise<Errorable<T>>;
 
     // silent (unless you explicitly ask it to be shouty)
-    ensurePresent(options: EnsurePresentOptions): Promise<boolean>;
+    ensurePresent(options: EnsurePresentOptions, signal?: AbortSignal): Promise<boolean>;
     invokeCommandArgs(args: readonly string[], stdin?: string, signal?: AbortSignal): Promise<ExecResult>;
     spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup?: boolean, signal?: AbortSignal): Promise<ArgsBackgroundExecResult>;
 
@@ -208,12 +208,12 @@ class KubectlImpl implements Kubectl {
         }
     }
 
-    async ensurePresent(options: EnsurePresentOptions): Promise<boolean> {
+    async ensurePresent(options: EnsurePresentOptions, signal?: AbortSignal): Promise<boolean> {
         if (this.context.pathfinder) {
             return true;
         }
 
-        const status = await findBinary(this.context);
+        const status = await findBinary(this.context, signal);
         if (status.found) {
             return true;
         }
@@ -256,10 +256,7 @@ class KubectlImpl implements Kubectl {
                 };
                 this.backgroundCancellation.signal.addEventListener('abort', cleanup, { once: true });
                 signal?.addEventListener('abort', cleanup, { once: true });
-                // taskkill /T needs the live root; do not target a potentially recycled Windows PID after exit.
-                if (process.platform !== 'win32') {
-                    child.once('exit', cleanup);
-                }
+                child.once('exit', cleanup);
                 child.once('close', () => {
                     this.backgroundCancellation.signal.removeEventListener('abort', cleanup);
                     signal?.removeEventListener('abort', cleanup);

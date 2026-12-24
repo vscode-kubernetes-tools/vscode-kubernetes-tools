@@ -206,7 +206,7 @@ async function resolveCommandInvocation(context: Context, args: readonly string[
     while (true) {
         throwIfAborted(signal);
         const revision = context.binaryRevision;
-        const findResult = await findBinary(context);
+        const findResult = await findBinary(context, signal);
         throwIfAborted(signal);
         if (revision !== context.binaryRevision) {
             continue;
@@ -223,14 +223,16 @@ async function resolveCommandInvocation(context: Context, args: readonly string[
 }
 
 // This is silent - just caching over findBinaryCore
-export async function findBinary(context: Context): Promise<FindBinaryStatus> {
+export async function findBinary(context: Context, signal?: AbortSignal): Promise<FindBinaryStatus> {
     while (true) {
+        throwIfAborted(signal);
         if (context.status && context.status.found) {
             return context.status;
         }
 
         const revision = context.binaryRevision;
-        const fbr = await findBinaryCore(context);
+        const fbr = await findBinaryCore(context, signal);
+        throwIfAborted(signal);
         if (revision !== context.binaryRevision) {
             continue;
         }
@@ -242,7 +244,7 @@ export async function findBinary(context: Context): Promise<FindBinaryStatus> {
 }
 
 // This is silent: tells us whether we can find the required binary
-async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
+async function findBinaryCore(context: Context, signal?: AbortSignal): Promise<FindBinaryStatus> {
     if (context.pathfinder) {
         return { found: true, how: 'pathfinder' };
     }
@@ -252,7 +254,7 @@ async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
     if (configuredPath) {
         // Does the file exist?
         if (getUseWsl()) {
-            const found = await wslBinaryPathExists(context.shell, configuredPath);
+            const found = await wslBinaryPathExists(context.shell, configuredPath, undefined, signal);
             return { found, how: 'config', where: configuredPath };
         } else {
             const found = await context.fs.existsAsync(configuredPath);
@@ -261,7 +263,7 @@ async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
     }
 
     // No config so look on the system PATH.
-    const resolvedPath = await findBinaryPath(context.shell, context.binary.binBaseName);
+    const resolvedPath = await findBinaryPath(context.shell, context.binary.binBaseName, undefined, signal);
     return resolvedPath ? { found: true, how: 'path', where: resolvedPath } : { found: false, how: 'path' };
 }
 

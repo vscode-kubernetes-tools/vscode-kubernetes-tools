@@ -207,6 +207,7 @@ suite('Helm v1 compatibility', () => {
             kill: sinon.stub().returns(true),
         });
         sandbox.stub(process, 'platform').value('win32');
+        sandbox.stub(process, 'env').value({ SystemRoot: 'C:\\Windows' });
         const spawn = sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
 
         try {
@@ -217,22 +218,20 @@ suite('Helm v1 compatibility', () => {
             child.emit('close', 0);
 
             assert.deepStrictEqual(await resultPromise, { code: 0, stdout: '', stderr: '' });
-            assert.strictEqual(spawn.firstCall.args[0], 'C:\\Windows\\System32\\cmd.exe');
-            assert.deepStrictEqual(spawn.firstCall.args[1], [
+            const launch = JSON.parse(Buffer.from(spawn.firstCall.args[2]!.env!.VSCODE_KUBERNETES_JOB_CONFIG_0!, 'base64').toString());
+            assert.strictEqual(launch.executable, 'C:\\Windows\\System32\\cmd.exe');
+            assert.deepStrictEqual(launch.args, [
                 '/d', '/v:off', '/s', '/c', '""%VSCODE_KUBERNETES_V1_ARG_0%" version && echo ok"',
             ]);
-            assert.strictEqual(spawn.firstCall.args[2]?.env?.VSCODE_KUBERNETES_V1_ARG_0, 'C:\\Program Files\\Helm\\helm.exe');
+            assert.ok(launch.environment.includes('VSCODE_KUBERNETES_V1_ARG_0=C:\\Program Files\\Helm\\helm.exe\0'));
             assert.strictEqual(spawn.firstCall.args[2]?.shell, false);
-            assert.strictEqual(spawn.firstCall.args[2]?.windowsVerbatimArguments, true);
+            assert.strictEqual(launch.verbatim, true);
         } finally {
             sandbox.restore();
         }
     });
 
     test('escalates cleanup after the shell exits with a resistant descendant', async function () {
-        if (process.platform === 'win32') {
-            this.skip();
-        }
         this.timeout(15000);
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'helm-v1-cleanup-'));
         const marker = path.join(directory, 'helper.pid');
@@ -242,7 +241,8 @@ suite('Helm v1 compatibility', () => {
             await assert.rejects(
                 executeLegacyShellCommand(
                     [process.execPath],
-                    `${JSON.stringify(require.resolve('./fixtures/legacy-shell-process-tree'))} ${JSON.stringify(marker)}`,
+                    process.platform === 'win32' ? `"${require.resolve('./fixtures/legacy-shell-process-tree')}" "${marker}"` :
+                        `${JSON.stringify(require.resolve('./fixtures/legacy-shell-process-tree'))} ${JSON.stringify(marker)}`,
                     { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
                 ),
                 /output exceeded/

@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'child_process';
 import type { ChildProcess, SpawnOptions, SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import * as path from 'path';
+import * as fs from 'fs';
+import { WINDOWS_JOB_LAUNCHER } from './windows-process';
 
 export type { ChildProcess };
 
@@ -31,12 +33,15 @@ export function renderArgsForDisplay(args: readonly string[]): string {
 
 type OwnedProcessTree =
     { readonly kind: 'posix-group'; readonly pid: number } |
-    { readonly kind: 'windows-tree'; readonly pid: number; readonly environment: NodeJS.ProcessEnv };
+    { readonly kind: 'windows-job' };
 
 const ownedTrees = new WeakMap<ChildProcess, OwnedProcessTree>();
 const terminations = new WeakMap<ChildProcess, Promise<void>>();
 
 export function spawnCommand(invocation: CommandInvocation, ownProcessTree = false): ChildProcess {
+    if (ownProcessTree && process.platform === 'win32') {
+        return spawnWindowsJob(invocation);
+    }
     const options: SpawnOptions = {
         argv0: invocation.argv0,
         cwd: invocation.cwd,
@@ -47,11 +52,66 @@ export function spawnCommand(invocation: CommandInvocation, ownProcessTree = fal
     };
     const child = spawn(invocation.executable, [...invocation.args], options);
     if (ownProcessTree && child.pid && Number.isSafeInteger(child.pid) && child.pid > 0) {
-        ownedTrees.set(child, process.platform === 'win32' ?
-            { kind: 'windows-tree', pid: child.pid, environment: invocation.env || process.env } :
-            { kind: 'posix-group', pid: child.pid });
+        ownedTrees.set(child, { kind: 'posix-group', pid: child.pid });
     }
     return child;
+}
+
+// The returned child is a supervisor whose non-inheritable job handle owns the
+// target and descendants. Killing that exact ChildProcess closes the job handle,
+// even when the target exited first. Never fall back to an uncontained launch.
+export function spawnWindowsJob(invocation: CommandInvocation, windowsVerbatimArguments = false): ChildProcess {
+    const launcher = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe', process.env);
+    if (!launcher) { throw new Error('Unable to locate the Windows Job Object launcher.'); }
+    const environment = invocation.env || process.env;
+    if ([invocation.executable, ...invocation.args, invocation.argv0 || '', invocation.cwd || '',
+        ...Object.keys(environment), ...Object.values(environment)].some((value) => value?.includes('\0'))) {
+        throw new Error('Process launch values must not contain null bytes.');
+    }
+    const keys = Object.keys(environment).sort();
+    const seen = new Set<string>();
+    const entries = keys.filter((key) => {
+        if (environment[key] === undefined || seen.has(key.toUpperCase())) { return false; }
+        seen.add(key.toUpperCase());
+        return true;
+    }).map((key) => `${key}=${environment[key]}`);
+    const config = {
+        executable: resolveWindowsJobExecutable(invocation.executable, invocation.cwd, environment),
+        args: invocation.args,
+        argv0: invocation.argv0 || invocation.executable,
+        cwd: invocation.cwd,
+        environment: entries.join('\0') + '\0\0',
+        verbatim: windowsVerbatimArguments,
+    };
+    const payload = Buffer.from(JSON.stringify(config)).toString('base64');
+    const launcherEnvironment = { ...process.env };
+    const chunks = Math.ceil(payload.length / 16000);
+    launcherEnvironment.VSCODE_KUBERNETES_JOB_CHUNKS = String(chunks);
+    for (let i = 0; i < chunks; i++) {
+        launcherEnvironment[`VSCODE_KUBERNETES_JOB_CONFIG_${i}`] = payload.slice(i * 16000, (i + 1) * 16000);
+    }
+    const child = spawn(launcher, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_JOB_LAUNCHER, 'utf16le').toString('base64')], {
+        env: launcherEnvironment,
+        shell: false,
+        windowsHide: true,
+    });
+    ownedTrees.set(child, { kind: 'windows-job' });
+    return child;
+}
+
+function resolveWindowsJobExecutable(executable: string, cwd: string | undefined, environment: NodeJS.ProcessEnv): string {
+    if (path.win32.isAbsolute(executable)) { return executable; }
+    const directory = cwd || process.cwd();
+    const pathKey = Object.keys(environment).sort().find((key) => key.toUpperCase() === 'PATH');
+    const directories = /[\\/]/.test(executable) ? [directory] :
+        [directory, ...(pathKey ? environment[pathKey] || '' : '').split(';')];
+    for (const entry of directories) {
+        const base = path.win32.resolve(directory, entry.replace(/^"|"$/g, ''), executable);
+        for (const candidate of path.win32.extname(base) ? [base] : [base + '.exe', base]) {
+            try { if (fs.statSync(candidate).isFile()) { return candidate; } } catch { /* continue searching */ }
+        }
+    }
+    throw new Error(`Unable to resolve Windows executable '${executable}'.`);
 }
 
 // Only signal negative PIDs for groups created above. A leader's exit or pipe
@@ -63,7 +123,6 @@ export function terminateProcessTree(child: ChildProcess): Promise<void> {
     }
     const tree = ownedTrees.get(child);
     const termination = tree?.kind === 'posix-group' ? terminateGroup(tree.pid) :
-        tree?.kind === 'windows-tree' ? terminateWindowsTree(child, tree.pid, tree.environment) :
         terminateChild(child);
     terminations.set(child, termination);
     return termination;
@@ -92,74 +151,6 @@ async function terminateGroup(group: number): Promise<void> {
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
     }
-}
-
-async function terminateWindowsTree(child: ChildProcess, pid: number, environment: NodeJS.ProcessEnv): Promise<void> {
-    // taskkill uses numeric PIDs, not retained process handles. Never retry an exited root.
-    if (child.exitCode !== null || child.signalCode !== null) {
-        return;
-    }
-    const taskkill = windowsSystemExecutable('taskkill.exe', environment);
-    if (!taskkill) {
-        console.error('Unable to locate taskkill.exe; Windows descendant cleanup is incomplete.');
-        await terminateChild(child);
-        return;
-    }
-    await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        let terminator: ChildProcess;
-        try {
-            terminator = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], {
-                env: environment,
-                shell: false,
-                stdio: 'ignore',
-                windowsHide: true,
-            });
-        } catch (error) {
-            console.error(`Unable to start taskkill.exe; Windows descendant cleanup is incomplete: ${String(error)}`);
-            void terminateChild(child).then(resolve, reject);
-            return;
-        }
-        const finish = (error?: string) => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            clearTimeout(timer);
-            if (!error) {
-                // taskkill completion can arrive before Node observes the target's exit.
-                void waitForChildExit(child).then(resolve, reject);
-                return;
-            }
-            console.error(`Windows descendant cleanup is incomplete: ${error}`);
-            void terminateChild(child).then(resolve, reject);
-        };
-        const timer = setTimeout(() => {
-            terminator.kill();
-            finish('taskkill.exe timed out.');
-        }, 5000);
-        timer.unref();
-        terminator.once('error', (error) => finish(String(error)));
-        terminator.once('close', (code) => finish(code === 0 ? undefined : `taskkill.exe exited with code ${String(code)}.`));
-    });
-}
-
-async function waitForChildExit(child: ChildProcess): Promise<void> {
-    if (child.exitCode !== null || child.signalCode !== null) {
-        return;
-    }
-    await new Promise<void>((resolve, reject) => {
-        const onExit = () => {
-            clearTimeout(timer);
-            resolve();
-        };
-        const timer = setTimeout(() => {
-            child.off('exit', onExit);
-            reject(new Error('Timed out waiting for the Windows process to exit after taskkill.'));
-        }, 5000);
-        timer.unref();
-        child.once('exit', onExit);
-    });
 }
 
 function windowsSystemExecutable(filename: string, environment: NodeJS.ProcessEnv): string | undefined {

@@ -21,7 +21,7 @@ export type BinaryCommandExecutor = typeof executeCommand;
 const BINARY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 
-export async function findBinaryPath(shell: Shell, binName: string, execute: BinaryCommandExecutor = executeCommand): Promise<string | undefined> {
+export async function findBinaryPath(shell: Shell, binName: string, execute: BinaryCommandExecutor = executeCommand, signal?: AbortSignal): Promise<string | undefined> {
     if (!BINARY_NAME_PATTERN.test(binName)) {
         return undefined;
     }
@@ -37,7 +37,7 @@ export async function findBinaryPath(shell: Shell, binName: string, execute: Bin
     }
     try {
         // A fixed script is required to preserve PATH initialization by the user's guest shell.
-        const result = await execute({
+        const invocation = {
             executable: wsl,
             args: [
                 '--exec', '/bin/sh', '-c',
@@ -46,14 +46,15 @@ export async function findBinaryPath(shell: Shell, binName: string, execute: Bin
             ],
             cwd: opts.cwd,
             env: environment,
-        });
+        };
+        const result = await (signal ? execute(invocation, undefined, undefined, signal) : execute(invocation));
         return result.code === 0 ? singleAbsoluteGuestPath(result.stdout) : undefined;
     } catch (_err) {
         return undefined;
     }
 }
 
-export async function wslBinaryPathExists(shell: Shell, binaryPath: string, execute: BinaryCommandExecutor = executeCommand): Promise<boolean> {
+export async function wslBinaryPathExists(shell: Shell, binaryPath: string, execute: BinaryCommandExecutor = executeCommand, signal?: AbortSignal): Promise<boolean> {
     if (!binaryPath) {
         return false;
     }
@@ -64,12 +65,13 @@ export async function wslBinaryPathExists(shell: Shell, binaryPath: string, exec
         return false;
     }
     try {
-        const result = await execute({
+        const invocation = {
             executable: wsl,
             args: ['--exec', '/usr/bin/test', '-e', binaryPath],
             cwd: opts.cwd,
             env: environment,
-        });
+        };
+        const result = await (signal ? execute(invocation, undefined, undefined, signal) : execute(invocation));
         return result.code === 0;
     } catch (_err) {
         return false;

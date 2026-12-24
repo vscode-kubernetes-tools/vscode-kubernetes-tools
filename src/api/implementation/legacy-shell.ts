@@ -4,6 +4,7 @@ import { spawn } from 'child_process';
 import type { ChildProcess, SpawnOptions } from 'child_process';
 import * as path from 'path';
 import type { ShellResult } from '../../shell';
+import { spawnWindowsJob, terminateProcessTree as terminateOwnedTree } from '../../process';
 
 const MAX_BUFFER_BYTES = 20 * 1024 * 1024;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
@@ -30,7 +31,9 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
             windowsVerbatimArguments: shell.windowsVerbatimArguments,
             windowsHide: true,
         };
-        const child = spawn(shell.executable, shell.args, spawnOptions);
+        const child = process.platform === 'win32' ? spawnWindowsJob({
+            executable: shell.executable, args: shell.args, cwd: options.cwd, env: shell.env,
+        }, shell.windowsVerbatimArguments) : spawn(shell.executable, shell.args, spawnOptions);
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
         let outputBytes = 0;
@@ -44,7 +47,7 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
                 return;
             }
             failure = error;
-            cancelTreeEscalation = terminateProcessTree(child, shell.env);
+            cancelTreeEscalation = terminateProcessTree(child);
             cleanupTimer ??= setTimeout(() => {
                 if (!settled) {
                     settled = true;
@@ -102,33 +105,12 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
     });
 }
 
-function terminateProcessTree(child: ChildProcess, environment: NodeJS.ProcessEnv): () => void {
+function terminateProcessTree(child: ChildProcess): () => void {
     if (!child.pid) {
         return () => {};
     }
     if (process.platform === 'win32') {
-        if (child.exitCode !== null || child.signalCode !== null) {
-            return () => {};
-        }
-        const key = Object.keys(environment).find((name) => name.toLowerCase() === 'systemroot') ||
-            Object.keys(environment).find((name) => name.toLowerCase() === 'windir');
-        const systemRoot = key ? environment[key] : undefined;
-        if (systemRoot && path.win32.isAbsolute(systemRoot)) {
-            const terminator = spawn(path.win32.join(systemRoot, 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/t', '/f'], {
-                env: environment,
-                shell: false,
-                stdio: 'ignore',
-                windowsHide: true,
-            });
-            terminator.once('error', () => child.kill());
-            terminator.once('close', (code) => {
-                if (code !== 0 && child.exitCode === null && child.signalCode === null) {
-                    child.kill();
-                }
-            });
-            return () => {};
-        }
-        child.kill();
+        void terminateOwnedTree(child).catch((error) => console.error(`Unable to stop legacy Windows job: ${String(error)}`));
         return () => {};
     }
     try {
