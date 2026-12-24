@@ -595,7 +595,6 @@ suite('Kubectl v1 compatibility', () => {
         const authentication = path.join(directory, 'authentication.ready');
         const launcher = path.join(directory, 'port-forward');
         fs.copyFileSync(require.resolve('./fixtures/port-forward-process-tree'), launcher);
-        fs.copyFileSync(require.resolve('./fixtures/windows-helper'), path.join(directory, 'windows-helper.js'));
         let leaderPid: number | undefined;
         let helperPid: number | undefined;
         sandbox.stub(config, 'getUseWsl').returns(false);
@@ -629,14 +628,18 @@ suite('Kubectl v1 compatibility', () => {
             await waitForProcessExit(leaderPid);
             await waitForProcessExit(helperPid);
         } finally {
+            cancellation.cancel();
             kubectl.dispose();
+            await result;
+            if (!leaderPid && fs.existsSync(leaderMarker)) { leaderPid = Number(fs.readFileSync(leaderMarker, 'utf8')); }
+            if (!helperPid && fs.existsSync(marker)) { helperPid = Number(fs.readFileSync(marker, 'utf8')); }
             if (leaderPid && isProcessRunning(leaderPid)) {
                 try { process.kill(leaderPid, 'SIGKILL'); } catch { /* already gone */ }
             }
             if (helperPid && isProcessRunning(helperPid)) {
                 try { process.kill(helperPid, 'SIGKILL'); } catch { /* already gone */ }
             }
-            fs.rmSync(directory, { recursive: true, force: true });
+            await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         }
     });
     }

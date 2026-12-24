@@ -1,6 +1,5 @@
 import { spawn } from 'child_process';
 import * as fs from 'fs';
-import { startWindowsHelper } from './windows-helper';
 
 const helperMode = process.argv[3] === 'helper';
 const marker = helperMode ? process.argv[2] : process.env.VSCODE_KUBERNETES_TEST_HELPER_MARKER || process.argv[2];
@@ -32,17 +31,14 @@ if (helperMode) {
             });
         }
     };
-    if (process.platform === 'win32') {
-        if (mode === 'redirect-exit') { process.env.TEST_HELPER_REDIRECT = '1'; }
-        startWindowsHelper([__filename, marker, 'helper']);
-        const wait = () => fs.existsSync(marker) ? ready() : setTimeout(wait, 10);
-        wait();
-    } else {
-        const helper = spawn(process.execPath, [__filename, marker, 'helper'], {
-            env: process.env,
-            stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
-        });
-        helper.once('message', ready);
-    }
+    const helper = spawn(process.execPath, [__filename, marker, 'helper'], {
+        env: process.env,
+        // Bypass Node's own kill-on-close job, but remain in the outer job.
+        detached: process.platform === 'win32',
+        windowsHide: true,
+        stdio: ['ignore', mode === 'redirect-exit' ? 'ignore' : 'inherit', mode === 'redirect-exit' ? 'ignore' : 'inherit', 'ipc'],
+    });
+    helper.once('error', (error) => { throw error; });
+    helper.once('message', () => { helper.unref(); ready(); });
     setInterval(() => {}, 1000);
 }

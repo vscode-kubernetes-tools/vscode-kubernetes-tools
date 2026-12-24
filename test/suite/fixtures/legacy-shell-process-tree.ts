@@ -1,6 +1,5 @@
 import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
-import { startWindowsHelper } from './windows-helper';
 
 const marker = process.argv[2];
 if (!marker) {
@@ -26,17 +25,14 @@ if (process.argv[3] === 'helper') {
 } else {
     const groupLeader = process.platform === 'win32' ? String(process.ppid) :
         execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim();
-    if (process.platform === 'win32') {
-        startWindowsHelper([__filename, marker, 'helper', groupLeader]);
-        const wait = () => { if (!fs.existsSync(marker)) { setTimeout(wait, 10); } };
-        wait();
-    } else {
-        const helper = spawn(process.execPath, [__filename, marker, 'helper', groupLeader], {
-            env: process.env,
-            stdio: ['ignore', 'inherit', 'inherit'],
-        });
-        helper.unref();
-    }
+    const helper = spawn(process.execPath, [__filename, marker, 'helper', groupLeader], {
+        env: process.env,
+        detached: process.platform === 'win32',
+        windowsHide: true,
+        stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    helper.once('error', (error) => { throw error; });
+    helper.unref();
 }
 
 function isProcessRunning(pid: number): boolean {
