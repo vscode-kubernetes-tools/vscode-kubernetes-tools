@@ -62,7 +62,8 @@ Fixed shell scripts remain where a shell is part of the required semantics:
   ownership. Target arguments and environment are JSON data in chunked environment
   entries, never interpolated into PowerShell or C# source. Only the v1 adapter
   requests verbatim Windows arguments for its existing single-pass `cmd.exe` boundary.
-  The supervisor retains the job until all descendants exit; terminating its
+  The supervisor retains the job until the target exits and its output pipes close,
+  then closes the job to clean up any remaining helpers with redirected output. Terminating its
   process handle closes the job even after the target has exited. This requires
   Windows 10+ and Windows PowerShell with `Add-Type` permitted. Launcher failures
   fail closed, without an uncontained process or PID-based fallback.

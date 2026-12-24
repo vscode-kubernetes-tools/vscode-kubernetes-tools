@@ -73,7 +73,9 @@ class KubectlV1Impl implements KubectlV1 {
                     await terminateProcessTree(pfProcess);
                     return undefined;
                 }
-                const boundPort = await waitForForwarding(pfProcess, localPort, remotePort, startup.signal);
+                const targetType = podName.split('/')[0].toLowerCase();
+                const serviceTarget = podName.includes('/') && ['svc', 'service', 'services'].includes(targetType);
+                const boundPort = await waitForForwarding(pfProcess, localPort, remotePort, startup.signal, serviceTarget);
                 if (boundPort === undefined || startup.signal.aborted) {
                     await terminateProcessTree(pfProcess);
                     return undefined;
@@ -130,7 +132,7 @@ function isValidRemotePort(port: number): boolean {
 // interactive sign-in, with cancellation and a fixed deadline independent of output.
 const STARTUP_TIMEOUT_MS = 15 * 60 * 1000;
 
-function waitForForwarding(process: ChildProcess, localPort: number, remotePort: number, signal: AbortSignal): Promise<number | undefined> {
+function waitForForwarding(process: ChildProcess, localPort: number, remotePort: number, signal: AbortSignal, serviceTarget = false): Promise<number | undefined> {
     if (signal.aborted || process.exitCode !== null || process.signalCode !== null) {
         return Promise.resolve(undefined);
     }
@@ -155,7 +157,9 @@ function waitForForwarding(process: ChildProcess, localPort: number, remotePort:
             let match: RegExpExecArray | null;
             while ((match = pattern.exec(candidate)) !== null) {
                 const port = Number(match[1]);
-                if (isValidRemotePort(port) && (localPort === 0 || port === localPort) && Number(match[2]) === remotePort) {
+                const targetPort = Number(match[2]);
+                if (isValidRemotePort(port) && (localPort === 0 || port === localPort) &&
+                    isValidRemotePort(targetPort) && (serviceTarget || targetPort === remotePort)) {
                     finish(port);
                     return;
                 }

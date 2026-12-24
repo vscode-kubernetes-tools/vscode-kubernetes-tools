@@ -100,6 +100,24 @@ suite('Helm v1 compatibility', () => {
         assert.strictEqual(result.stdout.trim(), 'validated-helm-alias');
     });
 
+    test('keeps hostile POSIX launcher paths positional rather than shell syntax', async function () {
+        if (process.platform === 'win32') { this.skip(); }
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-path-boundary-'));
+        const executable = path.join(directory, 'node $(touch injected); \'" & literal');
+        fs.symlinkSync(process.execPath, executable);
+        try {
+            const result = await executeLegacyShellCommand([executable, '-p', 'process.argv[1]'], '"literal value"', {
+                cwd: directory,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            });
+            assert.strictEqual(result.code, 0, result.stderr);
+            assert.strictEqual(result.stdout.trim(), 'literal value');
+            assert.strictEqual(fs.existsSync(path.join(directory, 'injected')), false);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
     test('does not leak shim environment changes into shell suffixes', async () => {
         const node = process.env.npm_node_execpath;
         assert.ok(node && path.isAbsolute(node));

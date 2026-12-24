@@ -3,6 +3,7 @@
 // CreateProcess via PROC_THREAD_ATTRIBUTE_JOB_LIST (Windows 10+).
 export const WINDOWS_JOB_LAUNCHER = String.raw`
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 try {
     $payload = ''
     for ($i = 0; $i -lt [int]$env:VSCODE_KUBERNETES_JOB_CHUNKS; $i++) {
@@ -14,7 +15,13 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 using System.ComponentModel;
+using System.IO;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 public static class KubernetesJob {
+    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes {
+        public int length; public IntPtr descriptor; public int inherit;
+    }
     [StructLayout(LayoutKind.Sequential)] struct StartupInfo {
         public int cb; public IntPtr reserved, desktop, title;
         public int x, y, width, height, charsX, charsY, fill, flags;
@@ -40,21 +47,31 @@ public static class KubernetesJob {
         public BasicLimits basic; public IoCounters io;
         public UIntPtr processMemory, jobMemory, peakProcessMemory, peakJobMemory;
     }
-    [StructLayout(LayoutKind.Sequential)] struct Accounting {
-        public long userTime, kernelTime, periodUserTime, periodKernelTime;
-        public uint faults, total, active, terminated;
-    }
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security, string name);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits limits, int size);
-    [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting accounting, int size, IntPtr length);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returned);
     [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcess(string application, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity, bool inherit, uint flags, IntPtr environment, string cwd, ref StartupInfoEx startup, out ProcessInfo process);
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int kind);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SecurityAttributes security, uint size);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     static void Check(bool ok) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    static void Pipe(out IntPtr read, out IntPtr write) {
+        var security = new SecurityAttributes(); security.length = Marshal.SizeOf(security); security.inherit = 1;
+        Check(CreatePipe(out read, out write, ref security, 0));
+        Check(SetHandleInformation(read, 1, 0));
+    }
+    static Task Drain(IntPtr handle, Stream destination) {
+        return Task.Run(() => {
+            using (var source = new FileStream(new SafeFileHandle(handle, true), FileAccess.Read)) {
+                source.CopyTo(destination); destination.Flush();
+            }
+        });
+    }
     static string Quote(string value) {
         var result = new StringBuilder("\""); int slashes = 0;
         foreach (char c in value) {
@@ -69,6 +86,7 @@ public static class KubernetesJob {
         IntPtr job = CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         IntPtr attributes = IntPtr.Zero, jobValue = IntPtr.Zero, env = IntPtr.Zero;
+        IntPtr stdoutRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero, stderrRead = IntPtr.Zero, stderrWrite = IntPtr.Zero;
         ProcessInfo child = new ProcessInfo(); bool initialized = false;
         try {
             var limits = new ExtendedLimits(); limits.basic.flags = 0x2000; // KILL_ON_JOB_CLOSE, no breakaway
@@ -81,21 +99,28 @@ public static class KubernetesJob {
             Check(UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x2000D), jobValue, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero));
             var startup = new StartupInfoEx(); startup.info.cb = Marshal.SizeOf(startup);
             startup.attributes = attributes; startup.info.flags = 0x100;
-            startup.info.stdin = GetStdHandle(-10); startup.info.stdout = GetStdHandle(-11); startup.info.stderr = GetStdHandle(-12);
+            Pipe(out stdoutRead, out stdoutWrite); Pipe(out stderrRead, out stderrWrite);
+            startup.info.stdin = GetStdHandle(-10); startup.info.stdout = stdoutWrite; startup.info.stderr = stderrWrite;
             var command = new StringBuilder(verbatim ? argv0 : Quote(argv0));
             foreach (string arg in args) { command.Append(' '); command.Append(verbatim ? arg : Quote(arg)); }
             env = Marshal.StringToHGlobalUni(environment);
             Check(CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080400, env, String.IsNullOrEmpty(cwd) ? null : cwd, ref startup, out child));
-            // Retain the job after the target exits: helpers may still hold its pipes.
-            while (true) {
-                Accounting accounting;
-                Check(QueryInformationJobObject(job, 1, out accounting, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero));
-                if (accounting.active == 0) break;
-                System.Threading.Thread.Sleep(25);
-            }
+            CloseHandle(stdoutWrite); stdoutWrite = IntPtr.Zero;
+            CloseHandle(stderrWrite); stderrWrite = IntPtr.Zero;
+            var output = Drain(stdoutRead, Console.OpenStandardOutput()); stdoutRead = IntPtr.Zero;
+            var errors = Drain(stderrRead, Console.OpenStandardError()); stderrRead = IntPtr.Zero;
+            Check(WaitForSingleObject(child.process, 0xFFFFFFFF) == 0);
+            // Retain ownership while inherited output is open, but do not wait
+            // for persistent helpers with redirected stdio. Closing the job in
+            // finally cleans those up before returning the target exit code.
+            Task.WaitAll(output, errors);
             uint code; Check(GetExitCodeProcess(child.process, out code)); return unchecked((int)code);
         } finally {
             CloseHandle(job);
+            if (stdoutRead != IntPtr.Zero) CloseHandle(stdoutRead);
+            if (stdoutWrite != IntPtr.Zero) CloseHandle(stdoutWrite);
+            if (stderrRead != IntPtr.Zero) CloseHandle(stderrRead);
+            if (stderrWrite != IntPtr.Zero) CloseHandle(stderrWrite);
             if (child.thread != IntPtr.Zero) CloseHandle(child.thread);
             if (child.process != IntPtr.Zero) CloseHandle(child.process);
             if (initialized) DeleteProcThreadAttributeList(attributes);

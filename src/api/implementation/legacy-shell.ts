@@ -31,9 +31,20 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
             windowsVerbatimArguments: shell.windowsVerbatimArguments,
             windowsHide: true,
         };
-        const child = process.platform === 'win32' ? spawnWindowsJob({
-            executable: shell.executable, args: shell.args, cwd: options.cwd, env: shell.env,
-        }, shell.windowsVerbatimArguments) : spawn(shell.executable, shell.args, spawnOptions);
+        let child: ChildProcess;
+        if (process.platform === 'win32') {
+            child = spawnWindowsJob({
+                executable: shell.executable, args: shell.args, cwd: options.cwd, env: shell.env,
+            }, shell.windowsVerbatimArguments);
+        } else if (options.wslExecutable) {
+            child = spawn(options.wslExecutable, shell.args, spawnOptions);
+        } else {
+            // Make the interpreter and -c boundary explicit: only the released
+            // caller command is shell syntax. Launcher paths are positional data.
+            const [flag, script, ...positional] = shell.args;
+            if (flag !== '-c') { throw new Error('Invalid POSIX compatibility invocation.'); }
+            child = spawn('/bin/sh', ['-c', script, ...positional], spawnOptions);
+        }
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
         let outputBytes = 0;

@@ -3,6 +3,9 @@ import { executeCommand, executeCommandPiped, snapPipeInvocation, spawnCommand, 
 import * as sinon from 'sinon';
 import childProcesses = require('child_process');
 import { EventEmitter } from 'events';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
 suite('Process security', () => {
     test('only signals owned groups and stops escalation once the group is gone', async () => {
@@ -137,6 +140,7 @@ suite('Process security', () => {
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', JOB_TEST_VALUE: 'literal & value' },
         }, input, undefined, new AbortController().signal);
         assert.strictEqual(result.code, 0, result.stderr);
+        assert.strictEqual(result.stderr, '', 'supervisor progress must not pollute target stderr');
         assert.deepStrictEqual(JSON.parse(result.stdout), { args, input, env: 'literal & value' });
     });
 
@@ -154,6 +158,42 @@ suite('Process security', () => {
         });
 
         assert.strictEqual(Buffer.concat(output).toString('utf8'), '/external/bin/git');
+    });
+
+    test('Windows target completion does not wait for a persistent helper with redirected output', async function () {
+        if (process.platform !== 'win32') { this.skip(); }
+        this.timeout(15000);
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'job-output-completion-'));
+        const marker = path.join(directory, 'helper.pid');
+        const cancellation = new AbortController();
+        const timer = setTimeout(() => cancellation.abort(), 10000);
+        let helper: number | undefined;
+        try {
+            const result = await executeCommand({
+                executable: process.execPath,
+                args: [require.resolve('./fixtures/port-forward-process-tree'), marker, 'redirect-exit'],
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            }, undefined, undefined, cancellation.signal);
+            assert.strictEqual(result.code, 7, result.stderr);
+            assert.strictEqual(result.stdout, 'target complete\n');
+            assert.strictEqual(result.stderr, '');
+            helper = Number(fs.readFileSync(marker, 'utf8'));
+            const deadline = Date.now() + 3000;
+            while (true) {
+                try { process.kill(helper, 0); } catch (error) {
+                    assert.strictEqual((error as NodeJS.ErrnoException).code, 'ESRCH');
+                    break;
+                }
+                assert.ok(Date.now() < deadline, 'owned helper survived target/output completion');
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+        } finally {
+            clearTimeout(timer);
+            cancellation.abort();
+            if (!helper && fs.existsSync(marker)) { helper = Number(fs.readFileSync(marker, 'utf8')); }
+            if (helper) { try { process.kill(helper, 'SIGKILL'); } catch { /* already gone */ } }
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
     });
 
     test('does not report a signal-terminated pipeline source as successful', async () => {

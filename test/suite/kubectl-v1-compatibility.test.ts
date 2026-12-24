@@ -128,6 +128,21 @@ suite('Kubectl v1 compatibility', () => {
         sinon.assert.calledOnceWithExactly(reportFailure, failure, { whatFailed: 'Failed to start port forwarding' });
     });
 
+    for (const type of ['svc', 'service', 'services']) {
+        test(`accepts a mapped targetPort for ${type} while enforcing loopback and local port`, async () => {
+            const child = childProcess();
+            const api = impl({ spawnCommandArgs: sandbox.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child }) } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+            let ready = false;
+            const pending = api.portForward(`${type}/api`, 'default', 9000, 80).then((value) => { ready = true; return value; });
+            child.stdout.write('Forwarding from 0.0.0.0:9000 -> 8080\nForwarding from 127.0.0.1:9001 -> 8080\nForwarding from 127.0.0.1:9000 -> 0\n');
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            assert.strictEqual(ready, false);
+            child.stdout.write('Forwarding from [::1]:9000 -> 8080\n');
+            assert.ok(await pending);
+            sinon.assert.notCalled(child.kill);
+        });
+    }
+
     test('passes valid port-forward values as exact arguments', async () => {
         const child = childProcess();
         const spawnCommandArgs = sinon.stub().resolves({ resultKind: 'exec-child-process-started', childProcess: child });
@@ -580,6 +595,7 @@ suite('Kubectl v1 compatibility', () => {
         const authentication = path.join(directory, 'authentication.ready');
         const launcher = path.join(directory, 'port-forward');
         fs.copyFileSync(require.resolve('./fixtures/port-forward-process-tree'), launcher);
+        fs.copyFileSync(require.resolve('./fixtures/windows-helper'), path.join(directory, 'windows-helper.js'));
         let leaderPid: number | undefined;
         let helperPid: number | undefined;
         sandbox.stub(config, 'getUseWsl').returns(false);
