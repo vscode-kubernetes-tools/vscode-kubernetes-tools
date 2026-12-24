@@ -8,6 +8,7 @@ import path from "node:path";
 
 const configRoot = fileURLToPath(new URL(".", import.meta.url));
 const shellOptionMessage = "Set process shell options to the literal false value or omit them; pass executable arguments separately.";
+const forbiddenProcessLoaders = ["getBuiltinModule", "binding", "_linkedBinding"];
 
 const commandGuardrails = {
     rules: {
@@ -17,7 +18,7 @@ const commandGuardrails = {
                 schema: [],
                 messages: {
                     terminal: "Do not reference Terminal.sendText; launch an executable with shellArgs.",
-                    require: "Do not reference module.require; use static imports that enforce command-execution restrictions.",
+                    require: "Do not reference alternate Node loaders; use static imports that enforce command-execution restrictions.",
                 },
             },
             create(context) {
@@ -25,7 +26,7 @@ const commandGuardrails = {
                     if (name === "sendText") {
                         context.report({ node, messageId: "terminal" });
                     }
-                    if (["require", "createRequire", "mainModule", "getBuiltinModule"].includes(name)) {
+                    if (["require", "createRequire", "mainModule", ...forbiddenProcessLoaders].includes(name)) {
                         context.report({ node, messageId: "require" });
                     }
                 };
@@ -78,7 +79,7 @@ const commandGuardrails = {
                 return {
                     ImportDeclaration(node) {
                         if (["process", "node:process"].includes(node.source.value) && node.specifiers.some((specifier) =>
-                            specifier.type === "ImportSpecifier" && (specifier.imported.name || specifier.imported.value) === "getBuiltinModule"
+                            specifier.type === "ImportSpecifier" && forbiddenProcessLoaders.includes(specifier.imported.name || specifier.imported.value)
                         )) {
                             context.report({ node, messageId: "loader" });
                         }
@@ -86,7 +87,7 @@ const commandGuardrails = {
                     },
                     ExportNamedDeclaration(node) {
                         if (["process", "node:process"].includes(node.source?.value) && node.specifiers.some((specifier) =>
-                            ["getBuiltinModule", "default"].includes(specifier.local.name || specifier.local.value)
+                            [...forbiddenProcessLoaders, "default"].includes(specifier.local.name || specifier.local.value)
                         )) {
                             context.report({ node, messageId: "loader" });
                         }
@@ -114,6 +115,7 @@ const commandGuardrails = {
                 schema: [],
                 messages: {
                     unsafe: shellOptionMessage,
+                    reflective: "Do not write shell options reflectively or with an unknown key; use a checked property assignment instead.",
                 },
             },
             create(context) {
@@ -127,6 +129,7 @@ const commandGuardrails = {
                     return getStaticValue(node.key, scope(node))?.value;
                 };
                 const isShellProperty = (node) => staticPropertyName(node) === "shell";
+                const reflectiveWriters = [Object.defineProperty, Reflect.defineProperty, Reflect.set];
                 const isShellServiceType = (type) => {
                     const symbol = type.aliasSymbol || type.getSymbol();
                     return symbol?.getName() === "Shell" && symbol.declarations?.some((declaration) =>
@@ -188,6 +191,25 @@ const commandGuardrails = {
                     }
                 };
                 return {
+                    CallExpression(node) {
+                        // Static evaluation also resolves aliases and computed method
+                        // names, without matching a locally shadowed Object/Reflect.
+                        const method = getStaticValue(node.callee, scope(node))?.value;
+                        if (reflectiveWriters.includes(method)) {
+                            const key = node.arguments[1];
+                            const name = key && getStaticValue(key, scope(node));
+                            if (!name || String(name.value) === "shell") {
+                                context.report({ node, messageId: "reflective" });
+                            }
+                        }
+                    },
+                    MemberExpression(node) {
+                        const method = getStaticValue(node, scope(node))?.value;
+                        if (reflectiveWriters.includes(method) &&
+                            !(node.parent.type === "CallExpression" && node.parent.callee === node)) {
+                            context.report({ node, messageId: "reflective" });
+                        }
+                    },
                     AssignmentExpression(node) {
                         const allowSafeValue = node.operator === "=" &&
                             (getStaticValue(node.right, scope(node))?.value === false || isVerifiedShellService(node.right));
@@ -213,6 +235,16 @@ const commandGuardrails = {
                     Property(node) {
                         if (node.parent.type === "ObjectExpression") {
                             checkProperty(node);
+                        } else if (node.parent.type === "ObjectPattern") {
+                            const binding = node.parent.parent;
+                            const source = binding.type === "VariableDeclarator" ? binding.init :
+                                binding.type === "AssignmentExpression" ? binding.right : undefined;
+                            const object = source && getStaticValue(source, scope(node))?.value;
+                            const key = staticPropertyName(node);
+                            if ((object === Object || object === Reflect) &&
+                                reflectiveWriters.includes(object[key])) {
+                                context.report({ node, messageId: "reflective" });
+                            }
                         }
                     },
                     PropertyDefinition: checkProperty,

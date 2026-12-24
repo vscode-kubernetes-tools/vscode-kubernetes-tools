@@ -82,6 +82,10 @@ ESLint rejects, without allowing inline suppression in extension source:
 * `shelljs` imports;
 * direct `child_process` imports outside `src/process.ts` and the v1 adapter;
 * dynamically constructed CommonJS or ECMAScript module names;
+* alternate process loaders, including `binding` and `_linkedBinding` references,
+  imports, and re-exports;
+* reflective `shell` writes (including unknown keys) through `Object.defineProperty`,
+  `Reflect.defineProperty`, and `Reflect.set`, and capture of those writers;
 * shell options other than a literal `shell: false`; and
 * `Terminal.sendText` references in extension source.
 

@@ -162,6 +162,15 @@ suite('ESLint command guardrails', () => {
                 'const method = "getBuiltinModule"; process[method](name);',
                 'const { getBuiltinModule: load } = process; load("child_process");',
                 'const load = process.getBuiltinModule; load("child_process");',
+                ...['binding', '_linkedBinding'].flatMap((loader) => [
+                    `process.${loader}("spawn_sync");`,
+                    `process["${loader}"]("spawn_sync");`,
+                    `process[\`${loader}\`](name);`,
+                    `const method = "${loader}"; process[method](name);`,
+                    `const { ${loader}: load } = process; load(name);`,
+                    `const { ["${loader}"]: load } = process; load(name);`,
+                    `const load = process.${loader}; load(name);`,
+                ]),
             ]) {
                 const [result] = await eslint.lintText(source, { filePath: path.join(workspaceRoot, `src/shell.${extension}`) });
                 assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/no-command-member-bypass'), `${source}: ${JSON.stringify(result.messages)}`);
@@ -198,6 +207,10 @@ suite('ESLint command guardrails', () => {
             for (const source of [
                 'import { createRequire } from "node:module";',
                 'import { getBuiltinModule as load } from "node:process";',
+                'import { binding as load } from "node:process";',
+                'import { _linkedBinding as load } from "process";',
+                'export { binding as load } from "process";',
+                'export { _linkedBinding as load } from "node:process";',
                 'export { getBuiltinModule as load } from "node:process";',
                 'export { getBuiltinModule } from "process";',
                 'export * from "node:process";',
@@ -228,6 +241,51 @@ suite('ESLint command guardrails', () => {
         assert.ok(runtime.messages.some((message) => message.ruleId === 'command-guardrails/restricted-command-modules'));
         const [safeExport] = await eslint.lintText('export { platform, cwd } from "node:process";', { filePath: path.join(workspaceRoot, 'src/shell.ts') });
         assert.strictEqual(safeExport.errorCount, 0, JSON.stringify(safeExport.messages));
+    });
+
+    test('rejects reflective shell writes in the allowed process boundary and JavaScript', async function () {
+        this.timeout(30000);
+        const eslint = lintTextEngine();
+        for (const extension of ['ts', 'js']) {
+            for (const source of [
+                'Object.defineProperty(options, "shell", { value: true });',
+                'Reflect.defineProperty(options, "shell", { value: "/bin/sh" });',
+                'Object.defineProperty(options, "shell", { get() { return true; } });',
+                'const key = "sh" + "ell"; Object.defineProperty(options, key, descriptor);',
+                'Object["define" + "Property"](options, `shell`, { value: enabled });',
+                'const define = Object.defineProperty; define(options, "shell", { value: true });',
+                'const { defineProperty: define } = Reflect; define(options, "shell", descriptor);',
+                'let define; ({ defineProperty: define } = Object); define(options, "shell", descriptor);',
+                'const define = Reflect.defineProperty.bind(Reflect); define(options, "shell", descriptor);',
+                'Object.defineProperty.call(Object, options, "shell", { value: true });',
+                'const reflect = Reflect; reflect.defineProperty(options, "shell", descriptor);',
+                'Reflect.set(options, "shell", true);',
+                'Object.defineProperty(options, unknownKey, { value: true });',
+                'Reflect.set(options, unknownKey, true);',
+                // Descriptor maps must continue to be caught by the property rule.
+                'Object.defineProperties(options, { shell: { value: true } });',
+                'Object.create(null, { shell: { value: true } });',
+            ]) {
+                // TypeScript uses the actual spawn-import allowlist. JavaScript has
+                // the same shell-property rule, without requiring a typed program.
+                const prelude = extension === 'ts' ? 'import { spawn } from "child_process"; ' : '';
+                const [result] = await eslint.lintText(`${prelude}const options = {}; ${source} spawn("tool", [], options);`, {
+                    filePath: path.join(workspaceRoot, `src/process.${extension}`),
+                });
+                assert.ok(!result.messages.some((message) => message.fatal), JSON.stringify(result.messages));
+                assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/no-unverified-shell-option'), `${source}: ${JSON.stringify(result.messages)}`);
+            }
+            for (const source of [
+                'Object.defineProperty(options, "cwd", { value: "/tmp" });',
+                'Reflect.defineProperty(options, "windowsHide", { value: true });',
+                'Reflect.set(options, "cwd", "/tmp");',
+                'options.shell = false;',
+                'const optionsWithNoShell = { shell: false };',
+            ]) {
+                const [result] = await eslint.lintText(`const options = {}; ${source}`, { filePath: path.join(workspaceRoot, `src/process.${extension}`) });
+                assert.strictEqual(result.errorCount, 0, `${source}: ${JSON.stringify(result.messages)}`);
+            }
+        }
     });
 });
 
