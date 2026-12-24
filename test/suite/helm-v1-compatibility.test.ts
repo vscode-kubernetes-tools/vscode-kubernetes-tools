@@ -244,6 +244,7 @@ suite('Helm v1 compatibility', () => {
             assert.ok(launch.environment.includes('VSCODE_KUBERNETES_V1_ARG_0=C:\\Program Files\\Helm\\helm.exe\0'));
             assert.strictEqual(spawn.firstCall.args[2]?.shell, false);
             assert.strictEqual(launch.verbatim, true);
+            assert.strictEqual(launch.retainDescendantOutput, true);
         } finally {
             sandbox.restore();
         }

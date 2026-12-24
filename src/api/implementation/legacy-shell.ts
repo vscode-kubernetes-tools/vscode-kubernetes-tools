@@ -35,7 +35,7 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
         if (process.platform === 'win32') {
             child = spawnWindowsJob({
                 executable: shell.executable, args: shell.args, cwd: options.cwd, env: shell.env,
-            }, shell.windowsVerbatimArguments);
+            }, shell.windowsVerbatimArguments, 'legacy-output');
         } else if (options.wslExecutable) {
             child = spawn(options.wslExecutable, shell.args, spawnOptions);
         } else {

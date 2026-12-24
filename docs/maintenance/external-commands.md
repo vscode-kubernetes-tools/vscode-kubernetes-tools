@@ -62,8 +62,10 @@ Fixed shell scripts remain where a shell is part of the required semantics:
   ownership. Target arguments and environment are JSON data in chunked environment
   entries, never interpolated into PowerShell or C# source. Only the v1 adapter
   requests verbatim Windows arguments for its existing single-pass `cmd.exe` boundary.
-  The supervisor retains the job until the target exits and its output pipes close,
-  then closes the job to clean up any remaining helpers with redirected output. Terminating its
+  Normal owned commands close the job on target exit before draining output, so
+  surviving helpers cannot hold pipe EOF open indefinitely. The v1 shell adapter
+  explicitly retains descendant output until pipe closure, preserving legacy
+  shell semantics and output-limit cleanup. Terminating the supervisor's
   process handle closes the job even after the target has exited. This requires
   Windows 10+ and Windows PowerShell with `Add-Type` permitted. Launcher failures
   fail closed, without an uncontained process or PID-based fallback.

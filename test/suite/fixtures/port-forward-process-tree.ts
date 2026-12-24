@@ -20,8 +20,13 @@ if (helperMode) {
         if (mode === 'exit') {
             process.exit(0);
         }
-        if (mode === 'redirect-exit') {
+        if (mode === 'redirect-exit' || mode === 'pipe-exit') {
             process.stdout.write('target complete\n', () => process.exit(7));
+            return;
+        }
+        if (mode === 'ready-exit') {
+            process.stdin.once('data', () => process.exit(7));
+            process.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n');
             return;
         }
         if (mode === 'authenticate' || mode === 'authenticate-exit') {

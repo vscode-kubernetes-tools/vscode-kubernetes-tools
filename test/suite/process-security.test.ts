@@ -54,6 +54,7 @@ suite('Process security', () => {
             const config = JSON.parse(Buffer.from(spawn.firstCall.args[2]!.env!.VSCODE_KUBERNETES_JOB_CONFIG_0!, 'base64').toString());
             assert.deepStrictEqual(config.args, args);
             assert.strictEqual(config.environment, 'KUBECONFIG=selected\0\0');
+            assert.strictEqual(config.retainDescendantOutput, false);
             assert.strictEqual(spawn.firstCall.args[2]?.shell, false);
             sinon.assert.calledOnce(child.kill);
             sinon.assert.calledOnce(spawn);
@@ -160,7 +161,8 @@ suite('Process security', () => {
         assert.strictEqual(Buffer.concat(output).toString('utf8'), '/external/bin/git');
     });
 
-    test('Windows target completion does not wait for a persistent helper with redirected output', async function () {
+    for (const mode of ['redirect-exit', 'pipe-exit']) {
+    test(`Windows target completion does not wait for a persistent helper (${mode})`, async function () {
         if (process.platform !== 'win32') { this.skip(); }
         this.timeout(15000);
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'job-output-completion-'));
@@ -171,7 +173,7 @@ suite('Process security', () => {
         try {
             const result = await executeCommand({
                 executable: process.execPath,
-                args: [require.resolve('./fixtures/port-forward-process-tree'), marker, 'redirect-exit'],
+                args: [require.resolve('./fixtures/port-forward-process-tree'), marker, mode],
                 env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
             }, undefined, undefined, cancellation.signal);
             assert.strictEqual(result.code, 7, result.stderr);
@@ -195,6 +197,7 @@ suite('Process security', () => {
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
+    }
 
     test('does not report a signal-terminated pipeline source as successful', async () => {
         const result = await executeCommandPiped(

@@ -60,7 +60,7 @@ export function spawnCommand(invocation: CommandInvocation, ownProcessTree = fal
 // The returned child is a supervisor whose non-inheritable job handle owns the
 // target and descendants. Killing that exact ChildProcess closes the job handle,
 // even when the target exited first. Never fall back to an uncontained launch.
-export function spawnWindowsJob(invocation: CommandInvocation, windowsVerbatimArguments = false): ChildProcess {
+export function spawnWindowsJob(invocation: CommandInvocation, windowsVerbatimArguments = false, completion: 'target-exit' | 'legacy-output' = 'target-exit'): ChildProcess {
     const launcher = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe', process.env);
     if (!launcher) { throw new Error('Unable to locate the Windows Job Object launcher.'); }
     const environment = invocation.env || process.env;
@@ -82,6 +82,7 @@ export function spawnWindowsJob(invocation: CommandInvocation, windowsVerbatimAr
         cwd: invocation.cwd,
         environment: entries.join('\0') + '\0\0',
         verbatim: windowsVerbatimArguments,
+        retainDescendantOutput: completion === 'legacy-output',
     };
     const payload = Buffer.from(JSON.stringify(config)).toString('base64');
     const launcherEnvironment = { ...process.env };

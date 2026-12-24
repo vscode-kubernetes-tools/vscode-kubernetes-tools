@@ -583,8 +583,8 @@ suite('Kubectl v1 compatibility', () => {
         });
     }
 
-    for (const leaderExitsFirst of [false, true]) {
-    test(`terminates the Windows credential helper ${leaderExitsFirst ? 'after kubectl exits first' : 'during authentication'}`, async function () {
+    for (const mode of ['authenticate', 'authenticate-exit', 'ready-exit']) {
+    test(`terminates the Windows credential helper (${mode})`, async function () {
         if (process.platform !== 'win32') {
             this.skip();
         }
@@ -597,6 +597,7 @@ suite('Kubectl v1 compatibility', () => {
         fs.copyFileSync(require.resolve('./fixtures/port-forward-process-tree'), launcher);
         let leaderPid: number | undefined;
         let helperPid: number | undefined;
+        const spawn = sandbox.spy(processes, 'spawnCommand');
         sandbox.stub(config, 'getUseWsl').returns(false);
         const kubectl = createOnBinary({} as Host, {} as FS, fakeShell(true, {
             ...process.env,
@@ -604,40 +605,57 @@ suite('Kubectl v1 compatibility', () => {
             VSCODE_KUBERNETES_TEST_HELPER_MARKER: marker,
             VSCODE_KUBERNETES_TEST_LEADER_MARKER: leaderMarker,
             VSCODE_KUBERNETES_TEST_AUTH_MARKER: authentication,
-            VSCODE_KUBERNETES_TEST_TREE_MODE: leaderExitsFirst ? 'authenticate-exit' : 'authenticate',
+            VSCODE_KUBERNETES_TEST_TREE_MODE: mode,
         }, directory), process.execPath);
         const api = impl(kubectl, {} as PortForwardStatusBarManager);
         const result = api.portForward('api-0', 'default', 9000, 80);
         try {
             await waitForFile(marker);
             await waitForFile(leaderMarker);
-            await waitForFile(authentication);
+            if (mode !== 'ready-exit') { await waitForFile(authentication); }
             leaderPid = Number(fs.readFileSync(leaderMarker, 'utf8'));
             helperPid = Number(fs.readFileSync(marker, 'utf8'));
             assert.ok(leaderPid > 0 && helperPid > 0);
-            if (leaderExitsFirst) {
+            if (mode === 'ready-exit') {
+                const forwarding = await result;
+                assert.ok(forwarding, 'forward must become ready before target exit');
+                process.kill(helperPid, 0);
+                // Exit the target naturally, without cancelling or disposing the forward.
+                spawn.firstCall.returnValue.stdin!.end('exit');
                 await waitForProcessExit(leaderPid);
+                await waitForProcessExit(helperPid);
+                await waitForProcessExit(spawn.firstCall.returnValue.pid!);
+                forwarding.dispose();
+            } else if (mode === 'authenticate-exit') {
+                assert.strictEqual(await result, undefined);
+                await waitForProcessExit(leaderPid);
+                await waitForProcessExit(helperPid);
             } else {
                 process.kill(leaderPid, 0);
+                process.kill(helperPid, 0);
+                cancellation.cancel();
+                assert.strictEqual(await result, undefined);
+                await waitForProcessExit(leaderPid);
+                await waitForProcessExit(helperPid);
             }
-            process.kill(helperPid, 0);
-
-            cancellation.cancel();
-
-            assert.strictEqual(await result, undefined);
-            await waitForProcessExit(leaderPid);
-            await waitForProcessExit(helperPid);
         } finally {
             cancellation.cancel();
             kubectl.dispose();
-            await result;
+            await result.catch(() => undefined);
+            const supervisor = spawn.firstCall?.returnValue;
+            if (supervisor) {
+                await terminateProcessTree(supervisor);
+                if (supervisor.pid) { await waitForProcessExit(supervisor.pid); }
+            }
             if (!leaderPid && fs.existsSync(leaderMarker)) { leaderPid = Number(fs.readFileSync(leaderMarker, 'utf8')); }
             if (!helperPid && fs.existsSync(marker)) { helperPid = Number(fs.readFileSync(marker, 'utf8')); }
             if (leaderPid && isProcessRunning(leaderPid)) {
                 try { process.kill(leaderPid, 'SIGKILL'); } catch { /* already gone */ }
+                await waitForProcessExit(leaderPid);
             }
             if (helperPid && isProcessRunning(helperPid)) {
                 try { process.kill(helperPid, 'SIGKILL'); } catch { /* already gone */ }
+                await waitForProcessExit(helperPid);
             }
             await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         }

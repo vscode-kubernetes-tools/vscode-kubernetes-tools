@@ -82,7 +82,7 @@ public static class KubernetesJob {
         }
         result.Append('\\', slashes * 2); result.Append('"'); return result.ToString();
     }
-    public static int Run(string executable, string[] args, string argv0, string cwd, string environment, bool verbatim) {
+    public static int Run(string executable, string[] args, string argv0, string cwd, string environment, bool verbatim, bool retainDescendantOutput) {
         IntPtr job = CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         IntPtr attributes = IntPtr.Zero, jobValue = IntPtr.Zero, env = IntPtr.Zero;
@@ -110,13 +110,17 @@ public static class KubernetesJob {
             var output = Drain(stdoutRead, Console.OpenStandardOutput()); stdoutRead = IntPtr.Zero;
             var errors = Drain(stderrRead, Console.OpenStandardError()); stderrRead = IntPtr.Zero;
             Check(WaitForSingleObject(child.process, 0xFFFFFFFF) == 0);
-            // Retain ownership while inherited output is open, but do not wait
-            // for persistent helpers with redirected stdio. Closing the job in
-            // finally cleans those up before returning the target exit code.
+            uint code; Check(GetExitCodeProcess(child.process, out code));
+            // Normal commands own their helpers only for the target lifetime.
+            // Kill remaining writers before draining so EOF cannot depend on a
+            // helper exiting voluntarily. Only v1 shells retain descendant output.
+            if (!retainDescendantOutput) {
+                Check(CloseHandle(job)); job = IntPtr.Zero;
+            }
             Task.WaitAll(output, errors);
-            uint code; Check(GetExitCodeProcess(child.process, out code)); return unchecked((int)code);
+            return unchecked((int)code);
         } finally {
-            CloseHandle(job);
+            if (job != IntPtr.Zero) CloseHandle(job);
             if (stdoutRead != IntPtr.Zero) CloseHandle(stdoutRead);
             if (stdoutWrite != IntPtr.Zero) CloseHandle(stdoutWrite);
             if (stderrRead != IntPtr.Zero) CloseHandle(stderrRead);
@@ -131,7 +135,7 @@ public static class KubernetesJob {
     }
 }
 '@
-    $code = [KubernetesJob]::Run($config.executable, [string[]]$config.args, $config.argv0, $config.cwd, $config.environment, $config.verbatim)
+    $code = [KubernetesJob]::Run($config.executable, [string[]]$config.args, $config.argv0, $config.cwd, $config.environment, $config.verbatim, $config.retainDescendantOutput)
     exit $code
 } catch {
     [Console]::Error.WriteLine($_.Exception.ToString())
