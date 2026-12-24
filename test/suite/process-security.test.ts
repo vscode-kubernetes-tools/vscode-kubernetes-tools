@@ -28,6 +28,37 @@ suite('Process security', () => {
         }
     });
 
+    test('uses the pinned taskkill executable for owned Windows trees', async () => {
+        const sandbox = sinon.createSandbox();
+        const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null, signalCode: null, kill: sandbox.stub() });
+        const terminator = Object.assign(new EventEmitter(), { kill: sandbox.stub() });
+        sandbox.stub(process, 'platform').value('win32');
+        const spawn = sandbox.stub(childProcesses, 'spawn');
+        spawn.onFirstCall().returns(child as unknown as childProcesses.ChildProcess);
+        spawn.onSecondCall().returns(terminator as unknown as childProcesses.ChildProcess);
+        try {
+            spawnCommand({ executable: 'C:\\Tools\\kubectl.exe', args: [], env: { SystemRoot: 'C:\\Windows' } }, true);
+            const cleanup = terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+            terminator.emit('close', 0);
+            await cleanup;
+            await terminateProcessTree(child as unknown as childProcesses.ChildProcess);
+
+            assert.strictEqual(spawn.firstCall.args[2]?.detached, undefined);
+            assert.strictEqual(spawn.secondCall.args[0], 'C:\\Windows\\System32\\taskkill.exe');
+            assert.deepStrictEqual(spawn.secondCall.args[1], ['/PID', '424242', '/T', '/F']);
+            assert.deepStrictEqual(spawn.secondCall.args[2], {
+                env: { SystemRoot: 'C:\\Windows' },
+                shell: false,
+                stdio: 'ignore',
+                windowsHide: true,
+            });
+            sinon.assert.notCalled(child.kill);
+            sinon.assert.calledTwice(spawn);
+        } finally {
+            sandbox.restore();
+        }
+    });
+
     test('passes hostile values as exact arguments without a shell', async () => {
         const values = [
             'plain value',
@@ -50,6 +81,40 @@ suite('Process security', () => {
         assert.strictEqual(result.code, 0);
         assert.strictEqual(result.stderr, '');
         assert.deepStrictEqual(JSON.parse(result.stdout), values);
+    });
+
+    test('cancels a running foreground probe and waits for process cleanup', async () => {
+        const controller = new AbortController();
+        let child: childProcesses.ChildProcess | undefined;
+        const result = executeCommand({
+            executable: process.execPath,
+            args: ['-e', 'process.stdout.write("ready");setInterval(()=>{},1000)'],
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        }, undefined, (process) => {
+            child = process;
+            process.stdout!.once('data', () => controller.abort());
+        }, controller.signal);
+        try {
+            await assert.rejects(result, /Command cancelled/);
+            assert.ok(child);
+            assert.ok(child.exitCode !== null || child.signalCode !== null);
+        } finally {
+            if (child) { await terminateProcessTree(child); }
+        }
+    });
+
+    test('does not spawn a foreground probe or pipeline after cancellation', async () => {
+        const controller = new AbortController();
+        controller.abort();
+        const spawn = sinon.stub(childProcesses, 'spawn');
+        try {
+            const invocation = { executable: process.execPath, args: [] };
+            await assert.rejects(executeCommand(invocation, undefined, undefined, controller.signal), /Command cancelled/);
+            await assert.rejects(executeCommandPiped(invocation, invocation, undefined, undefined, controller.signal), /Command cancelled/);
+            sinon.assert.notCalled(spawn);
+        } finally {
+            spawn.restore();
+        }
     });
 
     test('passes stdin as data', async () => {

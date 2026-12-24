@@ -13,7 +13,7 @@ import { ensureSuitableKubectl } from './components/kubectl/autoversion';
 import { invokeForResultArgs, ExternalBinary, FindBinaryStatus, ExecResult, ExecSucceeded, discardFailureInteractive, logText, parseJSON, findBinary, showErrorMessageWithInstallPrompt, ExecBinNotFound, FailedExecResult, ParsedExecResult, ArgsBackgroundExecResult, invokeBackgroundArgs } from './binutilplusplus';
 import { updateYAMLSchema } from './yaml-support/yaml-schema';
 import { Dictionary } from './utils/dictionary';
-import { getWindowsSystemExecutable } from './wsl';
+import { getWindowsSystemExecutable, wslTerminalEnvironment } from './wsl';
 
 const KUBECTL_OUTPUT_COLUMN_SEPARATOR = /\s\s+/g;
 
@@ -25,8 +25,8 @@ export interface Kubectl {
 
     // silent (unless you explicitly ask it to be shouty)
     ensurePresent(options: EnsurePresentOptions): Promise<boolean>;
-    invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult>;
-    spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup?: boolean): Promise<ArgsBackgroundExecResult>;
+    invokeCommandArgs(args: readonly string[], stdin?: string, signal?: AbortSignal): Promise<ExecResult>;
+    spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup?: boolean, signal?: AbortSignal): Promise<ArgsBackgroundExecResult>;
 
     // transiently shouty
     invokeCommandArgsWithFeedback(args: readonly string[], uiOptions: string | LongRunningUIOptions): Promise<ExecResult>;
@@ -65,7 +65,7 @@ interface Context {
     readonly host: Host;
     readonly fs: FS;
     readonly shell: Shell;
-    readonly pathfinder: (() => Promise<string>) | undefined;
+    readonly pathfinder: ((signal?: AbortSignal) => Promise<string>) | undefined;
     binFound: boolean;
     binPath: string;
     binaryRevision: number;
@@ -88,7 +88,7 @@ class KubectlImpl implements Kubectl {
         host: Host,
         fs: FS,
         shell: Shell,
-        pathfinder: (() => Promise<string>) | undefined,
+        pathfinder: ((signal?: AbortSignal) => Promise<string>) | undefined,
         kubectlFound: false, // TODO: this is now safe to remove
         watchExecutionConfiguration: boolean,
         watchActiveKubeconfig: boolean,
@@ -225,15 +225,21 @@ class KubectlImpl implements Kubectl {
         return false;
     }
 
-    async invokeCommandArgs(args: readonly string[], stdin?: string): Promise<ExecResult> {
-        return await invokeForResultArgs(this.context, args, stdin);
+    async invokeCommandArgs(args: readonly string[], stdin?: string, signal?: AbortSignal): Promise<ExecResult> {
+        return await invokeForResultArgs(this.context, args, stdin, signal);
     }
 
-    async spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup = false): Promise<ArgsBackgroundExecResult> {
-        const result = await invokeBackgroundArgs(this.context, args, this.backgroundCancellation.signal, onAuthPrompt, ownProcessGroup);
+    async spawnCommandArgs(args: readonly string[], onAuthPrompt?: () => void, ownProcessGroup = false, signal?: AbortSignal): Promise<ArgsBackgroundExecResult> {
+        const linked = linkAbortSignals(this.backgroundCancellation.signal, signal);
+        let result: ArgsBackgroundExecResult;
+        try {
+            result = await invokeBackgroundArgs(this.context, args, linked.signal, onAuthPrompt, ownProcessGroup);
+        } finally {
+            linked.dispose();
+        }
         if (result.resultKind === 'exec-child-process-started') {
             const child = result.childProcess;
-            if (this.backgroundCancellation.signal.aborted) {
+            if (this.backgroundCancellation.signal.aborted || signal?.aborted) {
                 if (ownProcessGroup) {
                     await terminateProcessTree(child);
                 } else if (child.exitCode === null && child.signalCode === null) {
@@ -249,8 +255,15 @@ class KubectlImpl implements Kubectl {
                     void terminateProcessTree(child).catch((error) => console.error(`Unable to terminate kubectl process group: ${String(error)}`));
                 };
                 this.backgroundCancellation.signal.addEventListener('abort', cleanup, { once: true });
-                child.once('exit', cleanup);
-                child.once('close', () => this.backgroundCancellation.signal.removeEventListener('abort', cleanup));
+                signal?.addEventListener('abort', cleanup, { once: true });
+                // taskkill /T needs the live root; do not target a potentially recycled Windows PID after exit.
+                if (process.platform !== 'win32') {
+                    child.once('exit', cleanup);
+                }
+                child.once('close', () => {
+                    this.backgroundCancellation.signal.removeEventListener('abort', cleanup);
+                    signal?.removeEventListener('abort', cleanup);
+                });
             }
             child.once('close', () => {
                 this.childProcesses = this.childProcesses.filter((process) => process !== child);
@@ -342,9 +355,7 @@ class KubectlImpl implements Kubectl {
         this.backgroundCancellation.abort();
         this.terminateOutputTerminals();
         this.childProcesses.forEach((child) => {
-            if (!child.killed) {
-                child.kill();
-            }
+            void terminateProcessTree(child).catch((error) => console.error(`Unable to terminate kubectl background process: ${String(error)}`));
         });
     }
 
@@ -389,8 +400,24 @@ function createSingleVersion(host: Host, fs: FS, shell: Shell): Kubectl {
 
 function createAutoVersioned(host: Host, fs: FS, shell: Shell): Kubectl {
     const bootstrapper = createSingleVersion(host, fs, shell);
-    const pathfinder = async () => (await ensureSuitableKubectl(bootstrapper, shell, host)) || 'kubectl';
+    const pathfinder = async (signal?: AbortSignal) => (await ensureSuitableKubectl(bootstrapper, shell, host, signal)) || 'kubectl';
     return new KubectlImpl(host, fs, shell, pathfinder, false, true, true, bootstrapper);
+}
+
+function linkAbortSignals(...signals: Array<AbortSignal | undefined>): { readonly signal: AbortSignal; dispose(): void } {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    for (const signal of signals) {
+        if (signal?.aborted) {
+            controller.abort();
+        } else {
+            signal?.addEventListener('abort', abort, { once: true });
+        }
+    }
+    return {
+        signal: controller.signal,
+        dispose: () => signals.forEach((signal) => signal?.removeEventListener('abort', abort)),
+    };
 }
 
 export function createOnBinary(host: Host, fs: FS, shell: Shell, bin: string): Kubectl {
@@ -485,14 +512,6 @@ async function resolveTerminalInvocation(context: Context, args: readonly string
             return { ...invocation, revision };
         }
     }
-}
-
-function wslTerminalEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    const shared = (environment.WSLENV || '')
-        .split(':')
-        .filter((entry) => entry.length > 0 && entry.split('/')[0] !== 'KUBECONFIG');
-    shared.push('KUBECONFIG/u');
-    return { ...environment, WSLENV: shared.join(':') };
 }
 
 async function resolveKubectlPath(

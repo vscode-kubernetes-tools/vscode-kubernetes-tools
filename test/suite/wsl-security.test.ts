@@ -99,6 +99,27 @@ suite('WSL argument security', () => {
         assert.strictEqual(wsl.normalizeWslPath('/home/user/chart'), '/home/user/chart');
     });
 
+    test('preserves mixed-case WSLENV entries while replacing KUBECONFIG sharing', () => {
+        const environment = {
+            SystemRoot: 'C:\\Windows',
+            WsLeNv: 'EXISTING/u:KubeConfig/p:OTHER',
+            KUBECONFIG: '/home/user/.kube/selected',
+        };
+
+        const result = wsl.wslTerminalEnvironment(environment);
+
+        assert.deepStrictEqual(result, {
+            SystemRoot: 'C:\\Windows',
+            KUBECONFIG: '/home/user/.kube/selected',
+            WSLENV: 'EXISTING/u:OTHER:KUBECONFIG/u',
+        });
+        assert.deepStrictEqual(environment, {
+            SystemRoot: 'C:\\Windows',
+            WsLeNv: 'EXISTING/u:KubeConfig/p:OTHER',
+            KUBECONFIG: '/home/user/.kube/selected',
+        });
+    });
+
     test('tests existence without listing or interpreting the path', () => {
         const invoke = sandbox.stub(wsl, 'execWslSync').returns({ code: 0, stdout: '', stderr: '' });
         assert.strictEqual(wslFs.existsSync('/tmp/-option & marker'), true);

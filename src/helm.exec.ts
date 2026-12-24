@@ -55,6 +55,7 @@ import { ExecCallback, monitorForAuthPrompt, shell as sh, ShellResult } from './
 import type { LegacyShellOptions } from './api/implementation/legacy-shell';
 import { openHelmGeneratedValuesFile, preview } from './utils/preview';
 import * as fs from './wsl-fs';
+import { wslTerminalEnvironment } from './wsl';
 
 export { HelmSyntaxVersion } from './components/helm/commands';
 
@@ -1120,12 +1121,13 @@ export async function legacyHelmCommand(mode: EnsureMode): Promise<{ readonly pr
     const options = sh.execOpts();
     let prefix: readonly string[];
     if (getUseWsl()) {
-        const wsl = windowsSystemExecutable('wsl.exe', options.env || process.env);
+        const environment = wslTerminalEnvironment(options.env || process.env);
+        const wsl = windowsSystemExecutable('wsl.exe', environment);
         if (!wsl) {
             return undefined;
         }
         prefix = [executable.path, ...(executable.argsPrefix || [])];
-        return { prefix, options: { cwd: options.cwd, env: options.env, wslExecutable: wsl } };
+        return { prefix, options: { cwd: options.cwd, env: environment, wslExecutable: wsl } };
     } else {
         prefix = [executable.path, ...(executable.argsPrefix || [])];
     }

@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
 import type { ChildProcess, SpawnOptions, SpawnSyncOptionsWithStringEncoding } from 'child_process';
+import * as path from 'path';
 
 export type { ChildProcess };
 
@@ -28,21 +29,27 @@ export function renderArgsForDisplay(args: readonly string[]): string {
     return args.map((arg) => JSON.stringify(arg)).join(' ');
 }
 
-const ownedGroups = new WeakMap<ChildProcess, number>();
+type OwnedProcessTree =
+    { readonly kind: 'posix-group'; readonly pid: number } |
+    { readonly kind: 'windows-tree'; readonly pid: number; readonly environment: NodeJS.ProcessEnv };
+
+const ownedTrees = new WeakMap<ChildProcess, OwnedProcessTree>();
 const terminations = new WeakMap<ChildProcess, Promise<void>>();
 
-export function spawnCommand(invocation: CommandInvocation, ownProcessGroup = false): ChildProcess {
+export function spawnCommand(invocation: CommandInvocation, ownProcessTree = false): ChildProcess {
     const options: SpawnOptions = {
         argv0: invocation.argv0,
         cwd: invocation.cwd,
         env: invocation.env,
         shell: false,
         windowsHide: true,
-        ...(ownProcessGroup && process.platform !== 'win32' ? { detached: true } : {}),
+        ...(ownProcessTree && process.platform !== 'win32' ? { detached: true } : {}),
     };
     const child = spawn(invocation.executable, [...invocation.args], options);
-    if (options.detached && child.pid) {
-        ownedGroups.set(child, child.pid);
+    if (ownProcessTree && child.pid && Number.isSafeInteger(child.pid) && child.pid > 0) {
+        ownedTrees.set(child, process.platform === 'win32' ?
+            { kind: 'windows-tree', pid: child.pid, environment: invocation.env || process.env } :
+            { kind: 'posix-group', pid: child.pid });
     }
     return child;
 }
@@ -54,8 +61,10 @@ export function terminateProcessTree(child: ChildProcess): Promise<void> {
     if (existing) {
         return existing;
     }
-    const group = ownedGroups.get(child);
-    const termination = group ? terminateGroup(group) : terminateChild(child);
+    const tree = ownedTrees.get(child);
+    const termination = tree?.kind === 'posix-group' ? terminateGroup(tree.pid) :
+        tree?.kind === 'windows-tree' ? terminateWindowsTree(child, tree.pid, tree.environment) :
+        terminateChild(child);
     terminations.set(child, termination);
     return termination;
 }
@@ -83,6 +92,64 @@ async function terminateGroup(group: number): Promise<void> {
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
     }
+}
+
+async function terminateWindowsTree(child: ChildProcess, pid: number, environment: NodeJS.ProcessEnv): Promise<void> {
+    // taskkill uses numeric PIDs, not retained process handles. Never retry an exited root.
+    if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+    }
+    const taskkill = windowsSystemExecutable('taskkill.exe', environment);
+    if (!taskkill) {
+        console.error('Unable to locate taskkill.exe; Windows descendant cleanup is incomplete.');
+        await terminateChild(child);
+        return;
+    }
+    await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let terminator: ChildProcess;
+        try {
+            terminator = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], {
+                env: environment,
+                shell: false,
+                stdio: 'ignore',
+                windowsHide: true,
+            });
+        } catch (error) {
+            console.error(`Unable to start taskkill.exe; Windows descendant cleanup is incomplete: ${String(error)}`);
+            void terminateChild(child).then(resolve, reject);
+            return;
+        }
+        const finish = (error?: string) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (!error) {
+                resolve();
+                return;
+            }
+            console.error(`Windows descendant cleanup is incomplete: ${error}`);
+            void terminateChild(child).then(resolve, reject);
+        };
+        const timer = setTimeout(() => {
+            terminator.kill();
+            finish('taskkill.exe timed out.');
+        }, 5000);
+        timer.unref();
+        terminator.once('error', (error) => finish(String(error)));
+        terminator.once('close', (code) => finish(code === 0 ? undefined : `taskkill.exe exited with code ${String(code)}.`));
+    });
+}
+
+function windowsSystemExecutable(filename: string, environment: NodeJS.ProcessEnv): string | undefined {
+    const key = Object.keys(environment).find((name) => name.toLowerCase() === 'systemroot') ||
+        Object.keys(environment).find((name) => name.toLowerCase() === 'windir');
+    const windowsDirectory = key ? environment[key] : undefined;
+    return windowsDirectory && path.win32.isAbsolute(windowsDirectory) ?
+        path.win32.join(windowsDirectory, 'System32', filename) :
+        undefined;
 }
 
 async function terminateChild(child: ChildProcess): Promise<void> {
@@ -132,24 +199,36 @@ export function executeCommandSync(invocation: SyncCommandInvocation): ProcessRe
 export function executeCommand(
     invocation: CommandInvocation,
     stdin?: string,
-    onSpawn?: (process: ChildProcess) => void
+    onSpawn?: (process: ChildProcess) => void,
+    signal?: AbortSignal
 ): Promise<ProcessResult> {
+    if (signal?.aborted) {
+        return Promise.reject(new Error('Command cancelled.'));
+    }
     return new Promise<ProcessResult>((resolve, reject) => {
-        const childProcess = spawnCommand(invocation);
+        const childProcess = spawnCommand(invocation, !!signal);
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
         let stdoutBytes = 0;
         let stderrBytes = 0;
         let settled = false;
 
+        const cleanup = () => signal?.removeEventListener('abort', cancel);
+
         const fail = (error: Error) => {
             if (settled) {
                 return;
             }
             settled = true;
-            childProcess.kill();
-            reject(error);
+            cleanup();
+            if (signal) {
+                void terminateProcessTree(childProcess).then(() => reject(error), reject);
+            } else {
+                childProcess.kill();
+                reject(error);
+            }
         };
+        const cancel = () => fail(new Error('Command cancelled.'));
 
         childProcess.stdout?.on('data', (data: Buffer | string) => {
             const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -180,19 +259,23 @@ export function executeCommand(
                 return;
             }
             settled = true;
+            cleanup();
             resolve({
                 code: code === null ? -1 : code,
                 stdout: Buffer.concat(stdout).toString('utf8'),
                 stderr: Buffer.concat(stderr).toString('utf8'),
             });
         });
+        signal?.addEventListener('abort', cancel, { once: true });
 
-        if (stdin !== undefined && childProcess.stdin) {
+        onSpawn?.(childProcess);
+        if (signal?.aborted) {
+            cancel();
+        } else if (stdin !== undefined && childProcess.stdin) {
             childProcess.stdin.end(stdin);
         } else {
             childProcess.stdin?.end();
         }
-        onSpawn?.(childProcess);
     });
 }
 
@@ -200,11 +283,15 @@ export function executeCommandPiped(
     sourceInvocation: CommandInvocation,
     destinationInvocation: CommandInvocation,
     stdin?: string,
-    onSourceSpawn?: (process: ChildProcess) => void
+    onSourceSpawn?: (process: ChildProcess) => void,
+    signal?: AbortSignal
 ): Promise<ProcessResult> {
+    if (signal?.aborted) {
+        return Promise.reject(new Error('Command cancelled.'));
+    }
     return new Promise<ProcessResult>((resolve, reject) => {
-        const source = spawnCommand(sourceInvocation);
-        const destination = spawnCommand(destinationInvocation);
+        const source = spawnCommand(sourceInvocation, !!signal);
+        const destination = spawnCommand(destinationInvocation, !!signal);
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
         let outputBytes = 0;
@@ -212,15 +299,23 @@ export function executeCommandPiped(
         let destinationCode: number | undefined;
         let settled = false;
 
+        const cleanup = () => signal?.removeEventListener('abort', cancel);
+
         const fail = (error: Error) => {
             if (settled) {
                 return;
             }
             settled = true;
-            source.kill();
-            destination.kill();
-            reject(error);
+            cleanup();
+            if (signal) {
+                void Promise.all([terminateProcessTree(source), terminateProcessTree(destination)]).then(() => reject(error), reject);
+            } else {
+                source.kill();
+                destination.kill();
+                reject(error);
+            }
         };
+        const cancel = () => fail(new Error('Command cancelled.'));
         const collect = (target: Buffer[], data: Buffer | string) => {
             const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
             outputBytes += chunk.length;
@@ -235,6 +330,7 @@ export function executeCommandPiped(
                 return;
             }
             settled = true;
+            cleanup();
             resolve({
                 code: sourceCode || destinationCode || 0,
                 stdout: Buffer.concat(stdout).toString('utf8'),
@@ -266,12 +362,15 @@ export function executeCommandPiped(
                 fail(error);
             }
         });
-        if (stdin !== undefined && source.stdin) {
+        signal?.addEventListener('abort', cancel, { once: true });
+        onSourceSpawn?.(source);
+        if (signal?.aborted) {
+            cancel();
+        } else if (stdin !== undefined && source.stdin) {
             source.stdin.end(stdin);
         } else {
             source.stdin?.end();
         }
-        onSourceSpawn?.(source);
     });
 }
 

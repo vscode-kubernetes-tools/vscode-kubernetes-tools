@@ -11,6 +11,22 @@ export function getWindowsSystemExecutable(filename: string, environment: NodeJS
         undefined;
 }
 
+export function wslTerminalEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const key = Object.keys(environment).find((name) => name.toLowerCase() === 'wslenv');
+    const shared = (key ? environment[key] || '' : '')
+        .split(':')
+        .filter((entry) => entry.length > 0 && entry.split('/')[0].toUpperCase() !== 'KUBECONFIG');
+    shared.push('KUBECONFIG/u');
+    const result = { ...environment };
+    for (const name of Object.keys(result)) {
+        if (name.toLowerCase() === 'wslenv') {
+            delete result[name];
+        }
+    }
+    result.WSLENV = shared.join(':');
+    return result;
+}
+
 export function normalizeWslPath(filePath: string): string {
     // Backslashes are filename characters in absolute guest paths.
     return filePath.startsWith('/') ? filePath : filePath.replace(/\\/g, '/');

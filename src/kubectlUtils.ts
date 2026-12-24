@@ -79,10 +79,14 @@ export interface DataHolder {
 
 export interface ConfigReadOptions {
     readonly silent?: boolean;  // TODO: get rid of this because it is ambiguous - but convenient for now!
+    readonly signal?: AbortSignal;
 }
 
 async function getKubeconfig(kubectl: Kubectl, options: ConfigReadOptions): Promise<Kubeconfig | null> {
-    const config = ExecResult.map<Kubeconfig>(await kubectl.invokeCommandArgs(['config', 'view', '-o', 'json']), JSON.parse);
+    const result = options.signal ?
+        await kubectl.invokeCommandArgs(['config', 'view', '-o', 'json'], undefined, options.signal) :
+        await kubectl.invokeCommandArgs(['config', 'view', '-o', 'json']);
+    const config = ExecResult.map<Kubeconfig>(result, JSON.parse);
     if (ExecResult.failed(config)) {
         if (options.silent) {
             console.log(ExecResult.failureMessage(config, {}));

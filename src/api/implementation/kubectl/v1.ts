@@ -46,28 +46,47 @@ class KubectlV1Impl implements KubectlV1 {
         }
         const nsarg = podNamespace ? ['--namespace', podNamespace] : [];
         const cmd = ['port-forward', podName, `${localPort}:${remotePort}`, ...nsarg];
-        const result = await this.kubectl.spawnCommandArgs(cmd, undefined, true);
-        if (result.resultKind !== 'exec-child-process-started') {
-            void this.kubectl.reportFailure(result, { whatFailed: 'Failed to start port forwarding' }).catch((reportingError) => {
-                console.error(`Unable to report kubectl v1 port-forward failure: ${String(reportingError)}`);
-            });
-            return undefined;
-        }
-        const pfProcess = result.childProcess;
-
-        const boundPort = await vscode.window.withProgress({
+        const started = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: `Starting port forwarding to ${podName}:${remotePort}. Complete cluster sign-in if prompted.`,
             cancellable: true,
         }, async (_progress, cancellation) => {
-            const port = await waitForForwarding(pfProcess, localPort, remotePort, cancellation);
-            if (port === undefined) {
-                await terminateProcessTree(pfProcess);
+            const startup = new AbortController();
+            const cancelListener = cancellation.onCancellationRequested(() => startup.abort());
+            const timer = setTimeout(() => startup.abort(), STARTUP_TIMEOUT_MS);
+            timer.unref();
+            if (cancellation.isCancellationRequested) {
+                startup.abort();
             }
-            return port;
+            try {
+                const result = await this.kubectl.spawnCommandArgs(cmd, undefined, true, startup.signal);
+                if (result.resultKind !== 'exec-child-process-started') {
+                    if (!startup.signal.aborted) {
+                        void this.kubectl.reportFailure(result, { whatFailed: 'Failed to start port forwarding' }).catch((reportingError) => {
+                            console.error(`Unable to report kubectl v1 port-forward failure: ${String(reportingError)}`);
+                        });
+                    }
+                    return undefined;
+                }
+                const pfProcess = result.childProcess;
+                if (startup.signal.aborted) {
+                    await terminateProcessTree(pfProcess);
+                    return undefined;
+                }
+                const boundPort = await waitForForwarding(pfProcess, localPort, remotePort, startup.signal);
+                if (boundPort === undefined || startup.signal.aborted) {
+                    await terminateProcessTree(pfProcess);
+                    return undefined;
+                }
+                return { pfProcess, boundPort };
+            } finally {
+                clearTimeout(timer);
+                cancelListener.dispose();
+            }
         });
 
-        if (boundPort !== undefined) {
+        if (started) {
+            const { pfProcess, boundPort } = started;
             const onTerminate: (() => void)[] = [ () => {
                 void terminateProcessTree(pfProcess).catch((error) => console.error(`Unable to stop port forwarding: ${String(error)}`));
             } ];
@@ -105,22 +124,19 @@ function isValidRemotePort(port: number): boolean {
 // interactive sign-in, with cancellation and a fixed deadline independent of output.
 const STARTUP_TIMEOUT_MS = 15 * 60 * 1000;
 
-function waitForForwarding(process: ChildProcess, localPort: number, remotePort: number, cancellation: vscode.CancellationToken): Promise<number | undefined> {
-    if (cancellation.isCancellationRequested || process.exitCode !== null || process.signalCode !== null) {
+function waitForForwarding(process: ChildProcess, localPort: number, remotePort: number, signal: AbortSignal): Promise<number | undefined> {
+    if (signal.aborted || process.exitCode !== null || process.signalCode !== null) {
         return Promise.resolve(undefined);
     }
     return new Promise<number | undefined>((resolve) => {
         let output = '';
         let settled = false;
-        const timer = setTimeout(() => finish(undefined), STARTUP_TIMEOUT_MS);
-        timer.unref();
         const finish = (port: number | undefined) => {
             if (settled) {
                 return;
             }
             settled = true;
-            clearTimeout(timer);
-            cancelListener.dispose();
+            signal.removeEventListener('abort', onCancel);
             process.stdout?.off('data', onData);
             process.off('close', onClose);
             process.off('error', onError);
@@ -142,9 +158,13 @@ function waitForForwarding(process: ChildProcess, localPort: number, remotePort:
         };
         const onClose = () => finish(undefined);
         const onError = () => finish(undefined);
+        const onCancel = () => finish(undefined);
         process.stdout?.on('data', onData);
         process.once('close', onClose);
         process.once('error', onError);
-        const cancelListener = cancellation.onCancellationRequested(() => finish(undefined));
+        signal.addEventListener('abort', onCancel, { once: true });
+        if (signal.aborted) {
+            onCancel();
+        }
     });
 }

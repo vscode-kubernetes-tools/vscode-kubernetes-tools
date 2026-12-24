@@ -14,6 +14,7 @@ import * as helmExec from '../../src/helm.exec';
 import * as vscode from 'vscode';
 import * as helmExecutable from '../../src/components/helm/executable';
 import * as config from '../../src/components/config/config';
+import { shell } from '../../src/shell';
 
 suite('Helm v1 compatibility', () => {
     for (const rejectedNotification of [false, true]) {
@@ -46,6 +47,37 @@ suite('Helm v1 compatibility', () => {
         const api = apiVersion('v1');
         assert.strictEqual(api.available, true);
         assert.strictEqual(typeof (api.api as HelmV1).invokeCommand, 'function');
+    });
+
+    test('shares the selected guest kubeconfig with WSL Helm v1 while preserving WSLENV', async () => {
+        const sandbox = sinon.createSandbox();
+        sandbox.stub(config, 'getUseWsl').returns(true);
+        sandbox.stub(config, 'getToolPath').returns('/usr/bin/helm');
+        sandbox.stub(helmExecutable, 'resolveHelmExecutableForExecution').resolves({ path: '/usr/bin/helm' });
+        sandbox.stub(shell, 'execOpts').returns({
+            cwd: 'C:\\workspace',
+            env: {
+                SystemRoot: 'C:\\Windows',
+                KUBECONFIG: '/home/user/.kube/selected',
+                WSLENV: 'EXISTING/u:KUBECONFIG/p:OTHER',
+            },
+        });
+        try {
+            assert.deepStrictEqual(await helmExec.legacyHelmCommand(helmExec.EnsureMode.Silent), {
+                prefix: ['/usr/bin/helm'],
+                options: {
+                    cwd: 'C:\\workspace',
+                    env: {
+                        SystemRoot: 'C:\\Windows',
+                        KUBECONFIG: '/home/user/.kube/selected',
+                        WSLENV: 'EXISTING/u:OTHER:KUBECONFIG/u',
+                    },
+                    wslExecutable: 'C:\\Windows\\System32\\wsl.exe',
+                },
+            });
+        } finally {
+            sandbox.restore();
+        }
     });
 
     test('bounds and returns output from the isolated compatibility shell', async () => {

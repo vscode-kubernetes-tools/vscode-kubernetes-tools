@@ -26,26 +26,32 @@ interface ClusterVersionCache {
     readonly versions: Dictionary<string>;
 }
 
-export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host: Host): Promise<string | undefined> {
+export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host: Host, signal?: AbortSignal): Promise<string | undefined> {
+    throwIfAborted(signal);
     if (!(await fs.existsAsync(getBasePath(shell)))) {
+        throwIfAborted(signal);
         await mkdirp(getBasePath(shell));
     }
 
-    const bootstrapperKubectl = await ensureBootstrapperKubectl(kubectl, shell, host);
+    const bootstrapperKubectl = await ensureBootstrapperKubectl(kubectl, shell, host, signal);
     if (!bootstrapperKubectl) {
         return undefined;
     }
 
-    const context = await getCurrentContext(bootstrapperKubectl, { silent: true });
+    const context = await getCurrentContext(bootstrapperKubectl, { silent: true, signal });
+    throwIfAborted(signal);
     if (!context) {
         return undefined;
     }
-    const serverVersion = await getServerVersion(bootstrapperKubectl, context.contextName);
+    const serverVersion = await getServerVersion(bootstrapperKubectl, context.contextName, signal);
+    throwIfAborted(signal);
     if (!serverVersion) {
         return undefined;
     }
     if (!(await gotKubectlVersion(shell, serverVersion))) {
+        throwIfAborted(signal);
         const downloaded = await downloadKubectlVersion(shell, host, serverVersion);
+        throwIfAborted(signal);
         if (!downloaded) {
             return undefined;
         }
@@ -136,13 +142,15 @@ async function getKubeconfigPathHash(): Promise<string | undefined> {
     return kubeconfigHashText;
 }
 
-async function getServerVersion(kubectl: Kubectl, context: string): Promise<string | undefined> {
+async function getServerVersion(kubectl: Kubectl, context: string, signal?: AbortSignal): Promise<string | undefined> {
     await ensureCacheIsForCurrentKubeconfig();
+    throwIfAborted(signal);
     const cachedVersions = await AUTO_VERSION_CACHE.get();
     if (cachedVersions.versions[context]) {
         return cachedVersions.versions[context];
     }
-    const versionInfo = ExecResult.map<any>(await kubectl.invokeCommandArgs(['version', '-o', 'json']), JSON.parse);
+    const versionInfo = ExecResult.map<any>(await kubectl.invokeCommandArgs(['version', '-o', 'json'], undefined, signal), JSON.parse);
+    throwIfAborted(signal);
     if (ExecResult.failed(versionInfo)) {
         return undefined;
     }
@@ -159,10 +167,12 @@ function defaultClusterVersionCache(): ClusterVersionCache {
     return { derivedFromKubeconfig: undefined, versions: {} };
 }
 
-async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host): Promise<Kubectl | undefined> {
+async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, host: Host, signal?: AbortSignal): Promise<Kubectl | undefined> {
     if (await naiveKubectl.ensurePresent({ silent: true })) {
+        throwIfAborted(signal);
         return naiveKubectl;
     }
+    throwIfAborted(signal);
 
     // There's no kubectl where we were hoping to find one. Is there one in
     // the autoversion directory?
@@ -176,6 +186,7 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
     const installationResult = await host.longRunning({ title: 'Downloading default version of kubectl', operationKey: OPERATION_ID_DOWNLOAD_KC_FOR_BOOTSTRAP }, () =>
         installer.installKubectl(shell)
     );
+    throwIfAborted(signal);
     if (!installationResult.succeeded) {
         return undefined;
     }
@@ -186,6 +197,12 @@ async function ensureBootstrapperKubectl(naiveKubectl: Kubectl, shell: Shell, ho
     }
 
     return kubectlCreateOnBinary(host, fs, shell, installedToolPath);
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+        throw new Error('Command cancelled.');
+    }
 }
 
 // TODO: would be nice to make this async

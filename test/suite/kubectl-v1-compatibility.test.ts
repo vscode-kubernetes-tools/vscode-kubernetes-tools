@@ -14,6 +14,14 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnCommand, terminateProcessTree } from '../../src/process';
+import { create, createOnBinary } from '../../src/kubectl';
+import * as config from '../../src/components/config/config';
+import * as autoversion from '../../src/components/kubectl/autoversion';
+import * as processes from '../../src/process';
+import type { FS } from '../../src/fs';
+import type { Host } from '../../src/host';
+import { Platform, Shell } from '../../src/shell';
+import { fs as extensionFs } from '../../src/fs';
 
 suite('Kubectl v1 compatibility', () => {
     let sandbox: sinon.SinonSandbox;
@@ -112,7 +120,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('0.1:9000 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a'], undefined, true);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80', '--namespace', 'team-a'], undefined, true, sinon.match.has('aborted', false));
     });
 
     test('recognizes readiness before truncating a large output chunk', async () => {
@@ -155,7 +163,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80'], undefined, true);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '9000:80'], undefined, true, sinon.match.has('aborted', false));
     });
 
     test('preserves local port zero for automatic allocation', async () => {
@@ -166,7 +174,7 @@ suite('Kubectl v1 compatibility', () => {
         child.stdout.write('Forwarding from 127.0.0.1:49152 -> 80\n');
 
         assert.ok(await result);
-        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '0:80', '--namespace', 'default'], undefined, true);
+        sinon.assert.calledOnceWithExactly(spawnCommandArgs, ['port-forward', 'api-0', '0:80', '--namespace', 'default'], undefined, true, sinon.match.has('aborted', false));
     });
 
     test('allows silent browser authentication to finish after the old startup deadline', async () => {
@@ -241,6 +249,162 @@ suite('Kubectl v1 compatibility', () => {
         assert.strictEqual(child.listenerCount('error'), 0);
         await clock.tickAsync(15 * 60 * 1000);
         sinon.assert.calledOnce(child.kill);
+    });
+
+    test('cancels a pending inferred-version probe without launching port-forward', async () => {
+        sandbox.stub(config, 'getUseWsl').returns(false);
+        let probeSignal: AbortSignal | undefined;
+        sandbox.stub(autoversion, 'ensureSuitableKubectl').callsFake(async (_kubectl, _shell, _host, signal) => {
+            probeSignal = signal;
+            await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+            throw new Error('Command cancelled.');
+        });
+        const spawn = sandbox.stub(processes, 'spawnCommand');
+        const kubectl = create(config.KubectlVersioning.Infer, {} as Host, {} as FS, fakeShell(false));
+        const reportFailure = sandbox.spy(kubectl, 'reportFailure');
+        const api = impl(kubectl, {} as PortForwardStatusBarManager);
+        try {
+            const result = api.portForward('api-0', 'default', 9000, 80);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            assert.ok(probeSignal);
+            assert.strictEqual(probeSignal.aborted, false);
+
+            cancellation.cancel();
+
+            assert.strictEqual(await result, undefined);
+            assert.strictEqual(probeSignal.aborted, true);
+            sinon.assert.notCalled(spawn);
+            sinon.assert.notCalled(reportFailure);
+        } finally {
+            kubectl.dispose();
+        }
+    });
+
+    test('starts the fixed startup deadline before executable resolution', async () => {
+        const clock = sandbox.useFakeTimers({ shouldClearNativeTimers: true });
+        let startupSignal: AbortSignal | undefined;
+        const failure = {
+            resultKind: 'exec-failed' as const,
+            execProgram: { binBaseName: 'kubectl', configKeyName: 'kubectl', displayName: 'Kubectl', offersInstall: true },
+            command: 'port-forward',
+            error: 'Command cancelled.',
+        };
+        const spawnCommandArgs = sandbox.stub().callsFake(async (_args, _onAuthPrompt, _owned, signal?: AbortSignal) => {
+            startupSignal = signal;
+            await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+            return failure;
+        });
+        const reportFailure = sandbox.stub();
+        const api = impl({ spawnCommandArgs, reportFailure } as unknown as Kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'default', 9000, 80);
+
+        await clock.tickAsync(15 * 60 * 1000 - 1);
+        assert.strictEqual(startupSignal?.aborted, false);
+        await clock.tickAsync(1);
+
+        assert.strictEqual(startupSignal?.aborted, true);
+        assert.strictEqual(await result, undefined);
+        sinon.assert.notCalled(reportFailure);
+    });
+
+    test('does not launch a forward when cancelled resolution later succeeds', async () => {
+        sandbox.stub(config, 'getUseWsl').returns(false);
+        let resolvePath!: (value: string) => void;
+        sandbox.stub(autoversion, 'ensureSuitableKubectl').returns(new Promise<string>((resolve) => { resolvePath = resolve; }));
+        const spawn = sandbox.stub(processes, 'spawnCommand');
+        const kubectl = create(config.KubectlVersioning.Infer, {} as Host, {} as FS, fakeShell(false));
+        const reportFailure = sandbox.stub(kubectl, 'reportFailure').resolves();
+        try {
+            const result = impl(kubectl, {} as PortForwardStatusBarManager).portForward('api-0', 'default', 9000, 80);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            cancellation.cancel();
+            resolvePath('/selected/kubectl');
+            assert.strictEqual(await result, undefined);
+            sinon.assert.notCalled(spawn);
+            sinon.assert.notCalled(reportFailure);
+        } finally {
+            kubectl.dispose();
+        }
+    });
+
+    test('passes cancellation to the uncached server-version probe', async () => {
+        sandbox.stub(config, 'getUseWsl').returns(false);
+        sandbox.stub(config, 'getActiveKubeconfig').returns('/missing/cancellation-test-kubeconfig');
+        sandbox.stub(extensionFs, 'existsAsync').callsFake(async (filename) => filename !== '/missing/cancellation-test-kubeconfig');
+        sandbox.stub(extensionFs, 'writeTextFile').resolves();
+        const controller = new AbortController();
+        let probeSignal: AbortSignal | undefined;
+        let probeStarted!: () => void;
+        const started = new Promise<void>((resolve) => { probeStarted = resolve; });
+        const invokeCommandArgs = sandbox.stub().callsFake(async (args: readonly string[], _stdin?: string, signal?: AbortSignal) => {
+            if (args[0] === 'config') {
+                return {
+                    resultKind: 'exec-succeeded',
+                    stdout: JSON.stringify({
+                        apiVersion: 'v1',
+                        'current-context': 'cancellation-test',
+                        clusters: [{ name: 'cluster', cluster: { server: 'https://example.invalid' } }],
+                        contexts: [{ name: 'cancellation-test', context: { cluster: 'cluster', user: 'user' } }],
+                        users: [{ name: 'user', user: {} }],
+                    }),
+                };
+            }
+            assert.deepStrictEqual(args, ['version', '-o', 'json']);
+            probeSignal = signal;
+            probeStarted();
+            await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+            return { resultKind: 'exec-failed', error: 'Command cancelled.' };
+        });
+        const kubectl = {
+            ensurePresent: sandbox.stub().resolves(true),
+            invokeCommandArgs,
+            reportFailure: sandbox.stub(),
+        } as unknown as Kubectl;
+        const inference = autoversion.ensureSuitableKubectl(kubectl, fakeShell(false), {} as Host, controller.signal);
+        await started;
+
+        assert.strictEqual(probeSignal, controller.signal);
+        controller.abort();
+
+        await assert.rejects(inference, /Command cancelled/);
+        sinon.assert.calledTwice(invokeCommandArgs);
+    });
+
+    test('shares the selected guest kubeconfig with WSL port-forward while preserving WSLENV', async () => {
+        sandbox.stub(config, 'getUseWsl').returns(true);
+        const child = childProcess();
+        const spawn = sandbox.stub(processes, 'spawnCommand').callsFake(() => {
+            queueMicrotask(() => child.emit('spawn'));
+            return child as unknown as ChildProcess;
+        });
+        const kubectl = createOnBinary({} as Host, {} as FS, fakeShell(false, {
+            SystemRoot: 'C:\\Windows',
+            KUBECONFIG: '/home/user/.kube/selected',
+            WSLENV: 'EXISTING/u:KUBECONFIG/p:OTHER',
+        }), '/usr/local/bin/kubectl');
+        const api = impl(kubectl, {} as PortForwardStatusBarManager);
+        try {
+            const result = api.portForward('api-0', 'team-a', 9000, 80);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            child.stdout.write('Forwarding from 127.0.0.1:9000 -> 80\n');
+            const forwarding = await result;
+            assert.ok(forwarding);
+            assert.deepStrictEqual(spawn.firstCall.args[0], {
+                executable: 'C:\\Windows\\System32\\wsl.exe',
+                args: ['--exec', '/usr/local/bin/kubectl', 'port-forward', 'api-0', '9000:80', '--namespace', 'team-a'],
+                cwd: 'C:\\workspace',
+                env: {
+                    SystemRoot: 'C:\\Windows',
+                    KUBECONFIG: '/home/user/.kube/selected',
+                    WSLENV: 'EXISTING/u:OTHER:KUBECONFIG/u',
+                },
+            });
+            assert.strictEqual(spawn.firstCall.args[1], true);
+            forwarding.dispose();
+        } finally {
+            child.emit('close', 0);
+            kubectl.dispose();
+        }
     });
 
     test('registers concurrent automatic allocations separately using their actual ports', async () => {
@@ -348,6 +512,57 @@ suite('Kubectl v1 compatibility', () => {
             }
         });
     }
+
+    test('terminates kubectl and its credential helper when Windows authentication is cancelled', async function () {
+        if (process.platform !== 'win32') {
+            this.skip();
+        }
+        this.timeout(15000);
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'port-forward-windows-tree-'));
+        const marker = path.join(directory, 'helper.pid');
+        const leaderMarker = path.join(directory, 'leader.pid');
+        const authentication = path.join(directory, 'authentication.ready');
+        const launcher = path.join(directory, 'port-forward');
+        fs.copyFileSync(require.resolve('./fixtures/port-forward-process-tree'), launcher);
+        let leaderPid: number | undefined;
+        let helperPid: number | undefined;
+        sandbox.stub(config, 'getUseWsl').returns(false);
+        const kubectl = createOnBinary({} as Host, {} as FS, fakeShell(true, {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: '1',
+            VSCODE_KUBERNETES_TEST_HELPER_MARKER: marker,
+            VSCODE_KUBERNETES_TEST_LEADER_MARKER: leaderMarker,
+            VSCODE_KUBERNETES_TEST_AUTH_MARKER: authentication,
+            VSCODE_KUBERNETES_TEST_TREE_MODE: 'authenticate',
+        }, directory), process.execPath);
+        const api = impl(kubectl, {} as PortForwardStatusBarManager);
+        const result = api.portForward('api-0', 'default', 9000, 80);
+        try {
+            await waitForFile(marker);
+            await waitForFile(leaderMarker);
+            await waitForFile(authentication);
+            leaderPid = Number(fs.readFileSync(leaderMarker, 'utf8'));
+            helperPid = Number(fs.readFileSync(marker, 'utf8'));
+            assert.ok(leaderPid > 0 && helperPid > 0);
+            process.kill(leaderPid, 0);
+            process.kill(helperPid, 0);
+
+            cancellation.cancel();
+
+            assert.strictEqual(await result, undefined);
+            await waitForProcessExit(leaderPid);
+            await waitForProcessExit(helperPid);
+        } finally {
+            kubectl.dispose();
+            if (leaderPid && isProcessRunning(leaderPid)) {
+                try { process.kill(leaderPid, 'SIGKILL'); } catch { /* already gone */ }
+            }
+            if (helperPid && isProcessRunning(helperPid)) {
+                try { process.kill(helperPid, 'SIGKILL'); } catch { /* already gone */ }
+            }
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
 });
 
 function childProcess() {
@@ -358,4 +573,44 @@ function childProcess() {
         exitCode: null,
         signalCode: null,
     });
+}
+
+function fakeShell(windows: boolean, env: NodeJS.ProcessEnv = {}, cwd = 'C:\\workspace'): Shell {
+    return {
+        isWindows: () => windows,
+        isUnix: () => !windows,
+        platform: () => windows ? Platform.Windows : Platform.Linux,
+        home: () => '',
+        combinePath: () => '',
+        fileUri: () => { throw new Error('unused'); },
+        execOpts: () => ({ cwd, env }),
+        which: () => null,
+        cat: () => '',
+        ls: () => [],
+    };
+}
+
+async function waitForFile(filename: string): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(filename)) {
+        assert.ok(Date.now() < deadline, `Timed out waiting for ${filename}.`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+}
+
+async function waitForProcessExit(pid: number): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (isProcessRunning(pid)) {
+        assert.ok(Date.now() < deadline, `Timed out waiting for process ${pid} to exit.`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+}
+
+function isProcessRunning(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
 }

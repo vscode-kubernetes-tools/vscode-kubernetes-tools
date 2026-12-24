@@ -8,7 +8,7 @@ import { Errorable } from './errorable';
 import { monitorForAuthPrompt } from './shell';
 import { CommandInvocation, executeCommand, executeCommandPiped, renderArgsForDisplay, snapPipeInvocation, spawnCommand, terminateProcessTree } from './process';
 import { execPath, findBinaryPath, isWindowsCommandScript, wslBinaryPathExists } from './binutil';
-import { getWindowsSystemExecutable } from './wsl';
+import { getWindowsSystemExecutable, wslTerminalEnvironment } from './wsl';
 
 export interface ExternalBinary {
     readonly displayName: string;
@@ -155,15 +155,15 @@ export interface Context {
     readonly host: Host;
     readonly fs: FS;
     readonly shell: Shell;
-    readonly pathfinder: (() => Promise<string>) | undefined;
+    readonly pathfinder: ((signal?: AbortSignal) => Promise<string>) | undefined;
     readonly binary: ExternalBinary;
     status: FindBinaryStatus | undefined;
     readonly binaryRevision?: number;
 }
 
-async function executablePath(context: Context): Promise<string> {
+async function executablePath(context: Context, signal?: AbortSignal): Promise<string> {
     if (context.pathfinder) {
-        return await context.pathfinder();
+        return await context.pathfinder(signal);
     }
     if (context.status && context.status.found && context.status.how !== 'pathfinder') {
         return context.status.where;
@@ -171,14 +171,15 @@ async function executablePath(context: Context): Promise<string> {
     return context.binary.binBaseName;
 }
 
-async function commandInvocation(context: Context, args: readonly string[]): Promise<CommandInvocation> {
-    const executable = await executablePath(context);
+async function commandInvocation(context: Context, args: readonly string[], signal?: AbortSignal): Promise<CommandInvocation> {
+    const executable = await executablePath(context, signal);
     if (isWindowsCommandScript(context.shell, executable)) {
         throw new Error(`Configured ${context.binary.displayName} path '${executable}' is a command script; configure an .exe path for shell-free execution.`);
     }
     const execOpts = context.shell.execOpts();
     if (getUseWsl()) {
-        const wsl = getWindowsSystemExecutable('wsl.exe', execOpts.env || process.env);
+        const environment = wslTerminalEnvironment(execOpts.env || process.env);
+        const wsl = getWindowsSystemExecutable('wsl.exe', environment);
         if (!wsl) {
             throw new Error('Unable to find the Windows system WSL executable.');
         }
@@ -186,7 +187,7 @@ async function commandInvocation(context: Context, args: readonly string[]): Pro
             executable: wsl,
             args: ['--exec', executable, ...args],
             cwd: execOpts.cwd,
-            env: execOpts.env,
+            env: environment,
         };
     }
     return {
@@ -201,17 +202,20 @@ type CommandResolution =
     { readonly found: false; readonly findResult: FindBinaryStatus } |
     { readonly found: true; readonly invocation: CommandInvocation; readonly revision: number | undefined };
 
-async function resolveCommandInvocation(context: Context, args: readonly string[]): Promise<CommandResolution> {
+async function resolveCommandInvocation(context: Context, args: readonly string[], signal?: AbortSignal): Promise<CommandResolution> {
     while (true) {
+        throwIfAborted(signal);
         const revision = context.binaryRevision;
         const findResult = await findBinary(context);
+        throwIfAborted(signal);
         if (revision !== context.binaryRevision) {
             continue;
         }
         if (!findResult.found) {
             return { found: false, findResult };
         }
-        const invocation = await commandInvocation(context, args);
+        const invocation = await commandInvocation(context, args, signal);
+        throwIfAborted(signal);
         if (revision === context.binaryRevision) {
             return { found: true, invocation, revision };
         }
@@ -261,11 +265,11 @@ async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
     return resolvedPath ? { found: true, how: 'path', where: resolvedPath } : { found: false, how: 'path' };
 }
 
-export async function invokeForResultArgs(context: Context, args: readonly string[], stdin: string | undefined): Promise<ExecResult> {
+export async function invokeForResultArgs(context: Context, args: readonly string[], stdin: string | undefined, signal?: AbortSignal): Promise<ExecResult> {
     const command = renderArgsForDisplay(args);
     try {
         while (true) {
-            const resolution = await resolveCommandInvocation(context, args);
+            const resolution = await resolveCommandInvocation(context, args, signal);
             if (!resolution.found) {
                 return { resultKind: 'exec-bin-not-found', execProgram: context.binary, command, findResult: resolution.findResult };
             }
@@ -274,8 +278,8 @@ export async function invokeForResultArgs(context: Context, args: readonly strin
             }
             const invocation = resolution.invocation;
             const result = getEnableSnapFlag() && context.shell.isUnix() ?
-                await executeCommandPiped(invocation, snapPipeInvocation(invocation, getUseWsl(), invocation.executable), stdin, monitorForAuthPrompt) :
-                await executeCommand(invocation, stdin, monitorForAuthPrompt);
+                await executeForegroundPipeline(invocation, stdin, signal) :
+                await executeForegroundCommand(invocation, stdin, signal);
             if (result.code === 0) {
                 return { resultKind: 'exec-succeeded', execProgram: context.binary, command, stdout: result.stdout };
             }
@@ -285,6 +289,17 @@ export async function invokeForResultArgs(context: Context, args: readonly strin
         const error = err instanceof Error ? err.message : String(err);
         return { resultKind: 'exec-failed', execProgram: context.binary, command, error };
     }
+}
+
+function executeForegroundCommand(invocation: CommandInvocation, stdin: string | undefined, signal?: AbortSignal) {
+    return signal ? executeCommand(invocation, stdin, monitorForAuthPrompt, signal) :
+        executeCommand(invocation, stdin, monitorForAuthPrompt);
+}
+
+function executeForegroundPipeline(invocation: CommandInvocation, stdin: string | undefined, signal?: AbortSignal) {
+    const destination = snapPipeInvocation(invocation, getUseWsl(), invocation.executable);
+    return signal ? executeCommandPiped(invocation, destination, stdin, monitorForAuthPrompt, signal) :
+        executeCommandPiped(invocation, destination, stdin, monitorForAuthPrompt);
 }
 
 export interface RunningProcess {
@@ -300,7 +315,7 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
         }
         let childProcess: ChildProcess;
         while (true) {
-            const resolution = await resolveCommandInvocation(context, args);
+            const resolution = await resolveCommandInvocation(context, args, signal);
             if (!resolution.found) {
                 return { resultKind: 'exec-bin-not-found', execProgram: context.binary, command, findResult: resolution.findResult };
             }
@@ -361,6 +376,12 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
         });
     } catch (error) {
         return { resultKind: 'exec-failed', execProgram: context.binary, command, error: String(error) };
+    }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+        throw new Error('Command cancelled.');
     }
 }
 
