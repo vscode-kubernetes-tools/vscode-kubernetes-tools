@@ -162,6 +162,13 @@ suite('ESLint command guardrails', () => {
                 'const method = "getBuiltinModule"; process[method](name);',
                 'const { getBuiltinModule: load } = process; load("child_process");',
                 'const load = process.getBuiltinModule; load("child_process");',
+                'Reflect.get(module, "require")("child_process").exec(command);',
+                'Reflect["get"](process, "binding")("spawn_sync");',
+                'const key = "sendText"; Reflect.get(terminal, key)(command);',
+                'Object.getOwnPropertyDescriptor(process, "_linkedBinding").value(name);',
+                'const read = Reflect.get; read(module, "require");',
+                'const { get: read } = Reflect; read(module, "require");',
+                'Reflect.get(module, unknownKey);',
                 ...['binding', '_linkedBinding'].flatMap((loader) => [
                     `process.${loader}("spawn_sync");`,
                     `process["${loader}"]("spawn_sync");`,
@@ -199,6 +206,25 @@ suite('ESLint command guardrails', () => {
         }
         const [normal] = await eslint.lintText('import { spawn } from "child_process";', { filePath: path.join(workspaceRoot, 'src/shell.ts') });
         assert.ok(normal.messages.some((message) => message.ruleId === 'no-restricted-imports'));
+    });
+
+    test('requires final literal shell false at spawn sinks despite unknown options keys', async () => {
+        const eslint = lintTextEngine();
+        for (const extension of ['ts', 'js']) {
+            const engine = extension === 'ts' ? eslint : new ESLint({ cwd: workspaceRoot, overrideConfigFile: 'eslint.config.mjs', overrideConfig: { languageOptions: { sourceType: 'module' } } });
+            for (const source of [
+                'function run(key) { spawn("tool", [], { [key]: true }); }',
+                'function run(key) { const options = {}; options[key] = true; spawn("tool", [], options); }',
+                'spawn("tool", [], { shell: false, ...options });',
+                'spawn("tool", [], { shell: false, [key]: true });',
+                'const run = spawn; run("tool", [], options);',
+            ]) {
+                const [result] = await engine.lintText(`import { spawn } from "child_process"; ${source}`, { filePath: path.join(workspaceRoot, `src/process.${extension}`) });
+                assert.ok(result.messages.some((message) => message.ruleId === 'command-guardrails/explicit-spawn-shell'), `${source}: ${JSON.stringify(result.messages)}`);
+            }
+            const [safe] = await engine.lintText('import { spawn as run } from "child_process"; run("tool", [], { ...options, shell: false }); Reflect.get(data, "name");', { filePath: path.join(workspaceRoot, `src/process.${extension}`) });
+            assert.ok(!safe.messages.some((message) => message.ruleId?.startsWith('command-guardrails/')), JSON.stringify(safe.messages));
+        }
     });
 
     test('blocks alternate loaders and runtime adapter imports outside v1', async () => {

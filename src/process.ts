@@ -21,6 +21,7 @@ export interface ProcessResult {
 }
 
 export interface SyncCommandInvocation extends CommandInvocation {
+    readonly timeoutMs?: number;
     readonly maxBufferBytes?: number;
     readonly stdio?: 'ignore' | 'pipe';
 }
@@ -37,6 +38,12 @@ type OwnedProcessTree =
 
 const ownedTrees = new WeakMap<ChildProcess, OwnedProcessTree>();
 const terminations = new WeakMap<ChildProcess, Promise<void>>();
+const closedChildren = new WeakSet<ChildProcess>();
+
+function trackClose(child: ChildProcess): ChildProcess {
+    child.once('close', () => closedChildren.add(child));
+    return child;
+}
 
 export function spawnCommand(invocation: CommandInvocation, ownProcessTree = false): ChildProcess {
     if (ownProcessTree && process.platform === 'win32') {
@@ -50,11 +57,11 @@ export function spawnCommand(invocation: CommandInvocation, ownProcessTree = fal
         windowsHide: true,
         ...(ownProcessTree && process.platform !== 'win32' ? { detached: true } : {}),
     };
-    const child = spawn(invocation.executable, [...invocation.args], options);
+    const child = spawn(invocation.executable, [...invocation.args], { ...options, shell: false });
     if (ownProcessTree && child.pid && Number.isSafeInteger(child.pid) && child.pid > 0) {
         ownedTrees.set(child, { kind: 'posix-group', pid: child.pid });
     }
-    return child;
+    return trackClose(child);
 }
 
 // The returned child is a supervisor whose non-inheritable job handle owns the
@@ -93,11 +100,11 @@ export function spawnWindowsJob(invocation: CommandInvocation, windowsVerbatimAr
     }
     const child = spawn(launcher, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_JOB_LAUNCHER, 'utf16le').toString('base64')], {
         env: launcherEnvironment,
-        shell: false,
         windowsHide: true,
+        shell: false,
     });
     ownedTrees.set(child, { kind: 'windows-job' });
-    return child;
+    return trackClose(child);
 }
 
 function resolveWindowsJobExecutable(executable: string, cwd: string | undefined, environment: NodeJS.ProcessEnv): string {
@@ -123,10 +130,39 @@ export function terminateProcessTree(child: ChildProcess): Promise<void> {
         return existing;
     }
     const tree = ownedTrees.get(child);
-    const termination = tree?.kind === 'posix-group' ? terminateGroup(tree.pid) :
-        terminateChild(child);
+    const termination = tree?.kind === 'posix-group' ? terminateOwnedGroup(child, tree.pid) : terminateChild(child);
     terminations.set(child, termination);
     return termination;
+}
+
+// Listen before signalling: close can race with both TERM and KILL. The bounded
+// wait starts after signalling finishes, allowing exited leaders' pipes to drain.
+async function awaitCloseDuring(child: ChildProcess, terminate: () => Promise<void>): Promise<void> {
+    let closed = closedChildren.has(child);
+    let complete!: () => void;
+    const completion = new Promise<void>((resolve) => { complete = resolve; });
+    const onClose = () => { closed = true; complete(); };
+    child.once('close', onClose);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        await terminate();
+        if (closed) { return; }
+        await Promise.race([
+            completion,
+            new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error('Process cleanup timed out waiting for close.')), 2000);
+            }),
+        ]);
+    } finally {
+        if (timer) { clearTimeout(timer); }
+        child.off('close', onClose);
+    }
+}
+
+async function terminateOwnedGroup(child: ChildProcess, group: number): Promise<void> {
+    await awaitCloseDuring(child, async () => {
+        await terminateGroup(group);
+    });
 }
 
 async function terminateGroup(group: number): Promise<void> {
@@ -164,10 +200,10 @@ function windowsSystemExecutable(filename: string, environment: NodeJS.ProcessEn
 }
 
 async function terminateChild(child: ChildProcess): Promise<void> {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (closedChildren.has(child) || child.exitCode !== null || child.signalCode !== null) {
         return;
     }
-    await new Promise<void>((resolve) => {
+    await awaitCloseDuring(child, () => new Promise<void>((resolve) => {
         const complete = () => {
             clearTimeout(timer);
             child.off('close', complete);
@@ -181,8 +217,9 @@ async function terminateChild(child: ChildProcess): Promise<void> {
         }, 2000);
         timer.unref();
         child.once('close', complete);
-        child.kill();
-    });
+        if (child.exitCode === null && child.signalCode === null) { child.kill(); }
+        else { complete(); }
+    }));
 }
 
 export function executeCommandSync(invocation: SyncCommandInvocation): ProcessResult {
@@ -195,8 +232,9 @@ export function executeCommandSync(invocation: SyncCommandInvocation): ProcessRe
         windowsHide: true,
         maxBuffer: invocation.maxBufferBytes || MAX_BUFFER_BYTES,
         stdio: invocation.stdio || 'pipe',
+        ...(invocation.timeoutMs === undefined ? {} : { timeout: invocation.timeoutMs }),
     };
-    const result = spawnSync(invocation.executable, [...invocation.args], options);
+    const result = spawnSync(invocation.executable, [...invocation.args], { ...options, shell: false });
     if (result.error) {
         throw result.error;
     }
@@ -302,7 +340,19 @@ export function executeCommandPiped(
     }
     return new Promise<ProcessResult>((resolve, reject) => {
         const source = spawnCommand(sourceInvocation, !!signal);
-        const destination = spawnCommand(destinationInvocation, !!signal);
+        // Own asynchronous source errors even if the next spawn throws before
+        // pipeline listeners can be attached.
+        const sourceLaunchError = () => {};
+        source.on('error', sourceLaunchError);
+        let destination: ChildProcess;
+        try {
+            destination = spawnCommand(destinationInvocation, !!signal);
+        } catch (error) {
+            void terminateProcessTree(source).then(() => reject(error), (cleanupError) => {
+                reject(new Error(`${String(error)}; source cleanup failed: ${String(cleanupError)}`));
+            });
+            return;
+        }
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
         let outputBytes = 0;
@@ -359,6 +409,7 @@ export function executeCommandPiped(
         destination.stdout?.on('data', (data) => collect(stdout, data));
         destination.stderr?.on('data', (data) => collect(stderr, data));
         source.once('error', fail);
+        source.off('error', sourceLaunchError);
         destination.once('error', fail);
         source.once('close', (code) => {
             sourceCode = code === null ? -1 : code;

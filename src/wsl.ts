@@ -1,6 +1,6 @@
 import type { ShellResult } from './shell';
 import * as path from 'path';
-import { executeCommandSync } from './process';
+import { executeCommand, executeCommandSync } from './process';
 
 export function getWindowsSystemExecutable(filename: string, environment: NodeJS.ProcessEnv): string | undefined {
     const key = Object.keys(environment).find((name) => name.toLowerCase() === 'systemroot') ||
@@ -32,13 +32,21 @@ export function normalizeWslPath(filePath: string): string {
     return filePath.startsWith('/') ? filePath : filePath.replace(/\\/g, '/');
 }
 
-export function execWslSync(args: readonly string[]): ShellResult {
+export async function execWsl(args: readonly string[], signal?: AbortSignal): Promise<ShellResult> {
+    const executable = getWindowsSystemExecutable('wsl.exe', process.env);
+    if (!executable) {
+        throw new Error('Unable to find the Windows system WSL executable.');
+    }
+    return executeCommand({ executable, args: ['--exec', ...args], env: process.env }, undefined, undefined, signal);
+}
+
+export function execWslSync(args: readonly string[], timeoutMs?: number): ShellResult {
     const executable = getWindowsSystemExecutable('wsl.exe', process.env);
     if (!executable) {
         throw new Error('Unable to find the Windows system WSL executable.');
     }
     try {
-        return executeCommandSync({ executable, args: ['--exec', ...args] });
+        return executeCommandSync({ executable, args: ['--exec', ...args], timeoutMs });
     } catch (error) {
         throw new Error(`Unable to run WSL: ${error instanceof Error ? error.message : String(error)}`);
     }

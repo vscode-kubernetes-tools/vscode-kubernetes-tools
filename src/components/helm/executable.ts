@@ -4,6 +4,7 @@ import type { ChildProcess } from '../../process';
 import { execPath, isWindowsCommandScript } from '../../binutil';
 import { CommandInvocation, executeCommand, ProcessResult } from '../../process';
 import type { Shell } from '../../shell';
+import { wslTerminalEnvironment } from '../../wsl';
 
 export type HelmCommandExecutor = typeof executeCommand;
 
@@ -23,7 +24,8 @@ export function helmCommandInvocation(
     const execOpts = shell.execOpts();
     const cwd = cwdOverride || execOpts.cwd;
     if (useWsl) {
-        const wsl = windowsSystemExecutable('wsl.exe', execOpts.env);
+        const environment = wslTerminalEnvironment(execOpts.env || process.env);
+        const wsl = windowsSystemExecutable('wsl.exe', environment);
         if (!wsl || !path.posix.isAbsolute(helm.path)) {
             throw new Error('Unable to find a safe WSL Helm executable.');
         }
@@ -31,7 +33,7 @@ export function helmCommandInvocation(
             executable: wsl,
             args: ['--exec', helm.path, ...(helm.argsPrefix || []), ...args],
             cwd,
-            env: execOpts.env,
+            env: environment,
         };
     }
 

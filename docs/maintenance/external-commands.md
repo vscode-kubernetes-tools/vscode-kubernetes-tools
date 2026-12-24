@@ -84,6 +84,9 @@ ESLint rejects, without allowing inline suppression in extension source:
 * dynamically constructed CommonJS or ECMAScript module names;
 * alternate process loaders, including `binding` and `_linkedBinding` references,
   imports, and re-exports;
+* reflective reads of loader/terminal members and capture of reflective readers;
+* spawn calls without a direct options object ending in literal `shell: false`,
+  so dynamic keys and spreads cannot override the process launch policy;
 * reflective `shell` writes (including unknown keys) through `Object.defineProperty`,
   `Reflect.defineProperty`, and `Reflect.set`, and capture of those writers;
 * shell options other than a literal `shell: false`; and

@@ -10,7 +10,8 @@ import * as config from '../../src/components/config/config';
 import * as wsl from '../../src/wsl';
 import * as wslFs from '../../src/wsl-fs';
 import { shell } from '../../src/shell';
-import { getKubeconfigPath, getKubeconfigFiles, loadKubeconfig } from '../../src/components/kubectl/kubeconfig';
+import { getKubeconfigPath, getKubeconfigPathAsync, getKubeconfigFiles, loadKubeconfig } from '../../src/components/kubectl/kubeconfig';
+import * as processes from '../../src/process';
 
 suite('WSL argument security', () => {
     let sandbox: sinon.SinonSandbox;
@@ -56,6 +57,16 @@ suite('WSL argument security', () => {
         } finally {
             restoreEnvironmentVariable('SystemRoot', previousSystemRoot);
         }
+    });
+
+    test('bounds the synchronous compatibility probe with a native timeout', () => {
+        sandbox.stub(process, 'env').value({ SystemRoot: 'C:\\Windows' });
+        const spawn = sandbox.stub(childProcesses, 'spawnSync').returns({
+            error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }),
+            status: null, signal: 'SIGTERM', pid: 1, output: [], stdout: '', stderr: '',
+        });
+        assert.throws(() => wsl.execWslSync(['printenv', 'HOME'], 5000), /timed out/);
+        assert.strictEqual(spawn.firstCall.args[2]?.timeout, 5000);
     });
 
     test('uses stat instead of an interpolated ls/grep pipeline', () => {
@@ -186,7 +197,34 @@ suite('WSL argument security', () => {
         const path = '/home/user/config & marker ';
         const invoke = sandbox.stub(wsl, 'execWslSync').returns({ code: 0, stdout: path, stderr: '' });
         assert.deepStrictEqual(getKubeconfigPath(), { pathType: 'wsl', wslPath: path });
-        sinon.assert.calledOnceWithExactly(invoke, ['sh', '-c', 'printf "%s" "${KUBECONFIG:-$HOME/.kube/config}"']);
+        sinon.assert.calledOnceWithExactly(invoke, ['sh', '-c', 'printf "%s" "${KUBECONFIG:-$HOME/.kube/config}"'], 5000);
+    });
+
+    test('resolves the guest default asynchronously and passes its signal to execution', async () => {
+        sandbox.stub(config, 'getActiveKubeconfig').returns(undefined);
+        sandbox.stub(process, 'env').value({ SystemRoot: 'C:\\Windows' });
+        const signal = new AbortController().signal;
+        const execute = sandbox.stub(processes, 'executeCommand').resolves({ code: 0, stdout: '/guest/config & literal ', stderr: '' });
+        const sync = sandbox.stub(wsl, 'execWslSync').throws(new Error('unexpected synchronous probe'));
+        assert.deepStrictEqual(await getKubeconfigPathAsync(signal), { pathType: 'wsl', wslPath: '/guest/config & literal ' });
+        sinon.assert.calledOnceWithExactly(execute, {
+            executable: 'C:\\Windows\\System32\\wsl.exe',
+            args: ['--exec', 'sh', '-c', 'printf "%s" "${KUBECONFIG:-$HOME/.kube/config}"'],
+            env: { SystemRoot: 'C:\\Windows' },
+        }, undefined, undefined, signal);
+        sinon.assert.notCalled(sync);
+    });
+
+    test('explicit guest kubeconfig skips discovery and an already aborted request launches nothing', async () => {
+        sandbox.stub(config, 'getActiveKubeconfig').returns('/guest/selected');
+        const execute = sandbox.stub(processes, 'executeCommand');
+        const sync = sandbox.stub(wsl, 'execWslSync');
+        assert.deepStrictEqual(await getKubeconfigPathAsync(), { pathType: 'wsl', wslPath: '/guest/selected' });
+        const controller = new AbortController();
+        controller.abort();
+        await assert.rejects(getKubeconfigPathAsync(controller.signal), /cancelled/);
+        sinon.assert.notCalled(execute);
+        sinon.assert.notCalled(sync);
     });
 
     test('discovers tools using default-shell PATH initialization with literal names', function () {

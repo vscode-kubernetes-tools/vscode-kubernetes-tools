@@ -92,7 +92,15 @@ class KubectlV1Impl implements KubectlV1 {
             const onTerminate: (() => void)[] = [ () => {
                 void terminateProcessTree(pfProcess).catch((error) => console.error(`Unable to stop port forwarding: ${String(error)}`));
             } ];
-            const terminator = { dispose: () => { for (const action of onTerminate) { action(); } } };
+            let terminated = false;
+            const dispose = () => {
+                if (terminated) { return; }
+                terminated = true;
+                pfProcess.off('exit', dispose);
+                pfProcess.off('close', dispose);
+                for (const action of onTerminate) { action(); }
+            };
+            const terminator = { dispose };
             if (options && options.showInUI && options.showInUI.location === 'status-bar') {
                 const session = {
                     podName,
@@ -106,6 +114,12 @@ class KubectlV1Impl implements KubectlV1 {
                 const cookie = this.portForwardStatusBarManager.registerPortForward(session);
                 const removeFromUI = () => this.portForwardStatusBarManager.unregisterPortForward(cookie);
                 onTerminate.push(removeFromUI);
+            }
+            pfProcess.once('exit', dispose);
+            pfProcess.once('close', dispose);
+            // The process may exit between readiness and progress completion.
+            if (pfProcess.exitCode !== null || pfProcess.signalCode !== null) {
+                dispose();
             }
             return vscode.Disposable.from(terminator);
         }

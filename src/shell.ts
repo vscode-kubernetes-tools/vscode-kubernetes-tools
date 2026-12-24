@@ -6,9 +6,9 @@ import * as path from 'path';
 import { getToolPath, getUseWsl } from './components/config/config';
 import { host } from './host';
 import type { ChildProcess } from './process';
-import { getKubeconfigPath } from './components/kubectl/kubeconfig';
+import { getKubeconfigPath, getKubeconfigPathAsync, KubeconfigPath } from './components/kubectl/kubeconfig';
 import { ExecResult } from './binutilplusplus';
-import { execWslSync, normalizeWslPath } from './wsl';
+import { execWsl, execWslSync, normalizeWslPath } from './wsl';
 import { kubeChannel } from './kubeChannel';
 
 export enum Platform {
@@ -25,9 +25,11 @@ export interface Shell {
     isUnix(): boolean;
     platform(): Platform;
     home(): string;
+    homeAsync?(signal?: AbortSignal): Promise<string>;
     combinePath(basePath: string, relativePath: string): string;
     fileUri(filePath: string): vscode.Uri;
     execOpts(): any;
+    execOptsAsync?(signal?: AbortSignal): Promise<any>;
     which(bin: string): string | null;
     cat(path: string): string;
     ls(path: string): string[];
@@ -38,9 +40,11 @@ export const shell: Shell = {
     isUnix : isUnix,
     platform : platform,
     home : home,
+    homeAsync,
     combinePath : combinePath,
     fileUri : fileUri,
     execOpts : execOpts,
+    execOptsAsync,
     which: which,
     cat: cat,
     ls: ls,
@@ -85,9 +89,16 @@ function concatIfSafe(homeDrive: string | undefined, homePath: string | undefine
     return undefined;
 }
 
+async function homeAsync(signal?: AbortSignal): Promise<string> {
+    if (!getUseWsl()) { return home(); }
+    const result = await execWsl(['printenv', 'HOME'], signal);
+    if (result.code !== 0) { throw new Error(result.stderr); }
+    return result.stdout.replace(/\r?\n$/, '');
+}
+
 function home(): string {
     if (getUseWsl()) {
-        const result = execWslSync(['printenv', 'HOME']);
+        const result = execWslSync(['printenv', 'HOME'], 5000);
         if (result.code !== 0) {
             throw new Error(result.stderr);
         }
@@ -131,6 +142,17 @@ function execOpts(): any {
         async: true
     };
     return opts;
+}
+
+async function execOptsAsync(signal?: AbortSignal): Promise<any> {
+    if (!getUseWsl()) { return shell.execOpts(); }
+    const kubeconfig = await getKubeconfigPathAsync(signal);
+    return { cwd: vscode.workspace.rootPath, env: shellEnvironment(process.env, kubeconfig), async: true };
+}
+
+export async function getExecOptions(shell: Shell, signal?: AbortSignal): Promise<any> {
+    if (signal?.aborted) { throw new Error('Command cancelled.'); }
+    return shell.execOptsAsync ? shell.execOptsAsync(signal) : shell.execOpts();
 }
 
 // Pattern to detect Azure AD device login prompts (covers multiple URL variants)
@@ -203,7 +225,7 @@ export function monitorForAuthPrompt(proc: ChildProcess, onAuthPrompt?: () => vo
     });
 }
 
-export function shellEnvironment(baseEnvironment: any): any {
+export function shellEnvironment(baseEnvironment: any, resolvedKubeconfig?: KubeconfigPath): any {
     const env = Object.assign({}, baseEnvironment);
     const pathVariable = pathVariableName(env);
     for (const tool of ['kubectl', 'helm', 'minikube']) {
@@ -215,7 +237,7 @@ export function shellEnvironment(baseEnvironment: any): any {
         }
     }
 
-    const kubeconfigPath = getKubeconfigPath();
+    const kubeconfigPath = resolvedKubeconfig || getKubeconfigPath();
     env['KUBECONFIG'] = kubeconfigPath.pathType === "host" ? kubeconfigPath.hostPath : kubeconfigPath.wslPath;
     return env;
 }

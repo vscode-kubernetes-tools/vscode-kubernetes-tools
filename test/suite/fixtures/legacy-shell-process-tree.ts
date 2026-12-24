@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'child_process';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 
 const marker = process.argv[2];
@@ -7,39 +7,33 @@ if (!marker) {
 }
 
 if (process.argv[3] === 'helper') {
-    const groupLeader = Number(process.argv[4]);
-    if (!Number.isSafeInteger(groupLeader) || groupLeader <= 0) {
-        throw new Error('Invalid process group leader.');
-    }
     process.on('SIGTERM', () => {});
     fs.writeFileSync(marker, String(process.pid));
-    const emitAfterLeaderExit = () => {
-        if (isProcessRunning(groupLeader)) {
-            setTimeout(emitAfterLeaderExit, 10);
+    process.send?.('ready');
+    process.disconnect?.();
+    const deadline = Date.now() + 8000;
+    const emitAfterRelease = () => {
+        if (!fs.existsSync(marker + '.release')) {
+            if (Date.now() >= deadline) {
+                process.stderr.write('Timed out waiting for output hand-off.\n');
+                process.exit(2);
+            }
+            setTimeout(emitAfterRelease, 10);
             return;
         }
         process.stdout.write(Buffer.alloc(20 * 1024 * 1024 + 1, 120));
     };
-    emitAfterLeaderExit();
+    emitAfterRelease();
     setInterval(() => {}, 1000);
 } else {
-    const groupLeader = process.platform === 'win32' ? String(process.ppid) :
-        execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim();
-    const helper = spawn(process.execPath, [__filename, marker, 'helper', groupLeader], {
+    fs.writeFileSync(marker + '.parent', String(process.pid));
+    const helper = spawn(process.execPath, [__filename, marker, 'helper'], {
         env: process.env,
         detached: process.platform === 'win32',
         windowsHide: true,
-        stdio: ['ignore', 'inherit', 'inherit'],
+        stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
     helper.once('error', (error) => { throw error; });
-    helper.unref();
-}
-
-function isProcessRunning(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'EPERM';
-    }
+    const timer = setTimeout(() => process.exit(2), 8000);
+    helper.once('message', () => { clearTimeout(timer); helper.unref(); process.exit(0); });
 }

@@ -182,8 +182,20 @@ suite('Helm command security', () => {
             executable: 'C:\\Windows\\System32\\wsl.exe',
             args: ['--exec', '/opt/Helm Tools/helm', 'show', 'repo/chart;$(marker)'],
             cwd: '/workspace path',
-            env: { PATH: '/usr/bin', SystemRoot: 'C:\\Windows' },
+            env: { PATH: '/usr/bin', SystemRoot: 'C:\\Windows', WSLENV: 'KUBECONFIG/u' },
         });
+    });
+
+    test('install, rollback and uninstall share the selected guest kubeconfig without mutating WSLENV', async () => {
+        const environment = { SystemRoot: 'C:\\Windows', KUBECONFIG: '/home/user/.kube/selected', WSLENV: 'OTHER/u:KUBECONFIG/p:KEEP' };
+        const shell = { ...fakeShell(false), execOpts: () => ({ env: environment }) };
+        const execute = sinon.stub().resolves({ code: 0, stdout: '', stderr: '' });
+        for (const args of [['install', 'api', 'repo/chart'], ['rollback', 'api', '1'], ['uninstall', 'api']]) {
+            await executeHelmCommand({ path: '/usr/bin/helm' }, args, shell, true, execute);
+            assert.deepStrictEqual(execute.lastCall.args[0].args, ['--exec', '/usr/bin/helm', ...args]);
+            assert.deepStrictEqual(execute.lastCall.args[0].env, { ...environment, WSLENV: 'OTHER/u:KEEP:KUBECONFIG/u' });
+        }
+        assert.strictEqual(environment.WSLENV, 'OTHER/u:KUBECONFIG/p:KEEP');
     });
 
     test('rejects native Windows command scripts', () => {

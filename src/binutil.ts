@@ -1,5 +1,5 @@
 import * as config from './components/config/config';
-import { Shell } from './shell';
+import { Shell, getExecOptions } from './shell';
 import { Host } from './host';
 import { FS } from './fs';
 import * as nativeFs from 'fs';
@@ -29,7 +29,7 @@ export async function findBinaryPath(shell: Shell, binName: string, execute: Bin
         return findNativeBinaryPath(shell, binName);
     }
 
-    const opts = shell.execOpts();
+    const opts = await getExecOptions(shell, signal);
     const environment = opts.env || process.env;
     const wsl = getWindowsSystemExecutable('wsl.exe', environment);
     if (!wsl) {
@@ -58,7 +58,7 @@ export async function wslBinaryPathExists(shell: Shell, binaryPath: string, exec
     if (!binaryPath) {
         return false;
     }
-    const opts = shell.execOpts();
+    const opts = await getExecOptions(shell, signal);
     const environment = opts.env || process.env;
     const wsl = getWindowsSystemExecutable('wsl.exe', environment);
     if (!wsl) {

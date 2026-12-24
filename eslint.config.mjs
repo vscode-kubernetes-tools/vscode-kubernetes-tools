@@ -19,9 +19,12 @@ const commandGuardrails = {
                 messages: {
                     terminal: "Do not reference Terminal.sendText; launch an executable with shellArgs.",
                     require: "Do not reference alternate Node loaders; use static imports that enforce command-execution restrictions.",
+                    reflective: "Reflective command-member reads require a known safe key and must not capture the reader.",
                 },
             },
             create(context) {
+                const readers = [Reflect.get, Object.getOwnPropertyDescriptor, Reflect.getOwnPropertyDescriptor];
+                const scope = (node) => context.sourceCode.getScope(node);
                 const checkName = (node, name) => {
                     if (name === "sendText") {
                         context.report({ node, messageId: "terminal" });
@@ -31,12 +34,32 @@ const commandGuardrails = {
                     }
                 };
                 return {
+                    CallExpression(node) {
+                        if (readers.includes(getStaticValue(node.callee, scope(node))?.value)) {
+                            const key = node.arguments[1];
+                            const name = key && getStaticValue(key, scope(node));
+                            if (!name) { context.report({ node, messageId: "reflective" }); }
+                            else { checkName(node, String(name.value)); }
+                        }
+                    },
                     MemberExpression(node) {
                         checkName(node, getPropertyName(node, context.sourceCode.getScope(node)));
+                        if (readers.includes(getStaticValue(node, scope(node))?.value) &&
+                            !(node.parent.type === "CallExpression" && node.parent.callee === node)) {
+                            context.report({ node, messageId: "reflective" });
+                        }
                     },
                     Property(node) {
                         if (node.parent.type === "ObjectPattern") {
                             checkName(node, getPropertyName(node, context.sourceCode.getScope(node)));
+                            const binding = node.parent.parent;
+                            const source = binding.type === "VariableDeclarator" ? binding.init :
+                                binding.type === "AssignmentExpression" ? binding.right : undefined;
+                            const object = source && getStaticValue(source, scope(node))?.value;
+                            if ((object === Object || object === Reflect) &&
+                                readers.includes(object[getPropertyName(node, scope(node))])) {
+                                context.report({ node, messageId: "reflective" });
+                            }
                         }
                     },
                     Identifier(node) {
@@ -46,6 +69,33 @@ const commandGuardrails = {
                         const reference = context.sourceCode.getScope(node).references.find((candidate) => candidate.identifier === node);
                         if (reference && (!reference.resolved || reference.resolved.defs.length === 0)) {
                             context.report({ node, messageId: "require" });
+                        }
+                    },
+                };
+            },
+        },
+        "explicit-spawn-shell": {
+            meta: {
+                type: "problem", schema: [],
+                messages: { unsafe: "Call spawn/spawnSync directly with an options object ending in literal shell: false; do not capture the primitive." },
+            },
+            create(context) {
+                return {
+                    Identifier(node) {
+                        const reference = context.sourceCode.getScope(node).references.find((candidate) => candidate.identifier === node);
+                        const definition = reference?.resolved?.defs[0];
+                        const imported = definition?.node;
+                        if (definition?.type !== "ImportBinding" || imported?.type !== "ImportSpecifier" ||
+                            !["child_process", "node:child_process"].includes(definition.parent?.source.value) ||
+                            !["spawn", "spawnSync"].includes(imported.imported.name || imported.imported.value)) {
+                            return;
+                        }
+                        const call = node.parent;
+                        const options = call.type === "CallExpression" && call.callee === node ? call.arguments[2] : undefined;
+                        const last = options?.type === "ObjectExpression" ? options.properties.at(-1) : undefined;
+                        if (last?.type !== "Property" || last.computed || last.kind !== "init" || last.method ||
+                            (last.key.name || last.key.value) !== "shell" || last.value.type !== "Literal" || last.value.value !== false) {
+                            context.report({ node, messageId: "unsafe" });
                         }
                     },
                 };
@@ -376,6 +426,7 @@ export default [
             "spaced-comment": "warn",
             "command-guardrails/no-unverified-shell-option": "error",
             "command-guardrails/no-command-member-bypass": "error",
+            "command-guardrails/explicit-spawn-shell": "error",
             "command-guardrails/restricted-command-modules": "error",
             "no-restricted-imports": [
                 "error",
@@ -466,6 +517,7 @@ export default [
         rules: {
             "command-guardrails/no-unverified-shell-option": "error",
             "command-guardrails/no-command-member-bypass": "error",
+            "command-guardrails/explicit-spawn-shell": "error",
             "command-guardrails/restricted-command-modules": "error",
             "no-restricted-imports": [
                 "error",

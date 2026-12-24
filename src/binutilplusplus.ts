@@ -2,7 +2,7 @@ import * as rx from 'rxjs';
 import type { ChildProcess } from "./process";
 import { Host } from './host';
 import { FS } from './fs';
-import { Shell } from './shell';
+import { Shell, getExecOptions } from './shell';
 import { getEnableSnapFlag, getToolPath, getUseWsl } from './components/config/config';
 import { Errorable } from './errorable';
 import { monitorForAuthPrompt } from './shell';
@@ -176,7 +176,7 @@ async function commandInvocation(context: Context, args: readonly string[], sign
     if (isWindowsCommandScript(context.shell, executable)) {
         throw new Error(`Configured ${context.binary.displayName} path '${executable}' is a command script; configure an .exe path for shell-free execution.`);
     }
-    const execOpts = context.shell.execOpts();
+    const execOpts = await getExecOptions(context.shell, signal);
     if (getUseWsl()) {
         const environment = wslTerminalEnvironment(execOpts.env || process.env);
         const wsl = getWindowsSystemExecutable('wsl.exe', environment);

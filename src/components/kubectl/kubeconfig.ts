@@ -3,7 +3,7 @@ import { fs } from '../../fs';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
 import * as nativeFs from 'fs';
-import { execWslSync } from '../../wsl';
+import { execWsl, execWslSync } from '../../wsl';
 import { refreshExplorer } from '../clusterprovider/common/explorer';
 import { getActiveKubeconfig, getUseWsl } from '../config/config';
 import { mkdirp } from 'mkdirp';
@@ -83,6 +83,21 @@ export async function loadKubeconfig(): Promise<any> {
     return kubeconfig;
 }
 
+const DEFAULT_WSL_KUBECONFIG_ARGS = ['sh', '-c', 'printf "%s" "${KUBECONFIG:-$HOME/.kube/config}"'];
+
+export async function getKubeconfigPathAsync(signal?: AbortSignal): Promise<KubeconfigPath> {
+    if (signal?.aborted) { throw new Error('Command cancelled.'); }
+    if (!getUseWsl() || getActiveKubeconfig()) {
+        return getKubeconfigPath();
+    }
+    const result = await execWsl(DEFAULT_WSL_KUBECONFIG_ARGS, signal);
+    if (signal?.aborted) { throw new Error('Command cancelled.'); }
+    if (result.code !== 0) {
+        throw new Error(`Impossible to retrieve the kubeconfig path from WSL. Error code: ${result.code}. Error output: ${result.stderr.trim()}`);
+    }
+    return { pathType: 'wsl', wslPath: result.stdout };
+}
+
 export function getKubeconfigPath(): KubeconfigPath {
     // If the user specified a kubeconfig path -WSL or not-, let's use it.
     let kubeconfigPath: string | undefined = getActiveKubeconfig();
@@ -91,7 +106,9 @@ export function getKubeconfigPath(): KubeconfigPath {
         if (!kubeconfigPath) {
             // User is using WSL: we want to use the same default that kubectl uses on Linux ($KUBECONFIG or home directory).
             // Fixed script expands guest variables without evaluating their contents.
-            const result = execWslSync(['sh', '-c', 'printf "%s" "${KUBECONFIG:-$HOME/.kube/config}"']);
+            // Retained for the released synchronous configuration API. Command
+            // startup uses getKubeconfigPathAsync and its operation signal.
+            const result = execWslSync(DEFAULT_WSL_KUBECONFIG_ARGS, 5000);
             if (result.code !== 0) {
                 throw new Error(`Impossible to retrieve the kubeconfig path from WSL. Error code: ${result.code}. Error output: ${result.stderr.trim()}`);
             }

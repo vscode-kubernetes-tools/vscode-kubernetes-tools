@@ -15,6 +15,7 @@ import * as vscode from 'vscode';
 import * as helmExecutable from '../../src/components/helm/executable';
 import * as config from '../../src/components/config/config';
 import { shell } from '../../src/shell';
+import { terminateProcessTree } from '../../src/process';
 
 suite('Helm v1 compatibility', () => {
     for (const rejectedNotification of [false, true]) {
@@ -255,25 +256,43 @@ suite('Helm v1 compatibility', () => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'helm-v1-cleanup-'));
         const marker = path.join(directory, 'helper.pid');
         let helperPid: number | undefined;
+        let supervisor: childProcesses.ChildProcess | undefined;
+        const operation = executeLegacyShellCommand(
+            [process.execPath],
+            process.platform === 'win32' ? `"${require.resolve('./fixtures/legacy-shell-process-tree')}" "${marker}"` :
+                `${JSON.stringify(require.resolve('./fixtures/legacy-shell-process-tree'))} ${JSON.stringify(marker)}`,
+            { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, onSpawn: (child) => { supervisor = child; } }
+        );
+        // Attach rejection handling immediately, including during the hand-off.
+        const outcome = operation.then((result) => ({ result, error: undefined }), (error: unknown) => ({ result: undefined, error }));
 
         try {
-            await assert.rejects(
-                executeLegacyShellCommand(
-                    [process.execPath],
-                    process.platform === 'win32' ? `"${require.resolve('./fixtures/legacy-shell-process-tree')}" "${marker}"` :
-                        `${JSON.stringify(require.resolve('./fixtures/legacy-shell-process-tree'))} ${JSON.stringify(marker)}`,
-                    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
-                ),
-                /output exceeded/
-            );
+            const deadline = Date.now() + 5000;
+            while (!fs.existsSync(marker) || !fs.existsSync(marker + '.parent')) {
+                assert.ok(Date.now() < deadline, 'legacy helper did not complete startup hand-off');
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
             helperPid = Number(fs.readFileSync(marker, 'utf8'));
             assert.ok(Number.isInteger(helperPid) && helperPid > 0);
+            await waitForProcessExit(Number(fs.readFileSync(marker + '.parent', 'utf8')));
+            fs.writeFileSync(marker + '.release', 'emit');
+            let timer: NodeJS.Timeout | undefined;
+            try {
+                const finished = await Promise.race([outcome, new Promise<never>((_resolve, reject) => {
+                    timer = setTimeout(() => reject(new Error('Legacy output-limit cleanup did not complete.')), 5000);
+                })]);
+                assert.match(String(finished.error), /output exceeded/);
+            } finally { if (timer) { clearTimeout(timer); } }
             await waitForProcessExit(helperPid);
         } finally {
+            if (supervisor) { await terminateProcessTree(supervisor); }
+            if (!helperPid && fs.existsSync(marker)) { helperPid = Number(fs.readFileSync(marker, 'utf8')); }
             if (helperPid && isProcessRunning(helperPid)) {
                 process.kill(helperPid, 'SIGKILL');
+                await waitForProcessExit(helperPid);
             }
-            fs.rmSync(directory, { recursive: true, force: true });
+            await outcome;
+            await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         }
     });
 

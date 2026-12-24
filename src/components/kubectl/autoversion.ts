@@ -9,7 +9,7 @@ import { Kubectl, createOnBinary as kubectlCreateOnBinary } from '../../kubectl'
 import { getCurrentContext } from '../../kubectlUtils';
 import { succeeded } from '../../errorable';
 import { FileBacked } from '../../utils/filebacked';
-import { getKubeconfigPath } from '../kubectl/kubeconfig';
+import { getKubeconfigPathAsync } from '../kubectl/kubeconfig';
 import { getToolPath } from '../config/config';
 import { Host } from '../../host';
 import { mkdirp } from 'mkdirp';
@@ -29,6 +29,13 @@ interface ClusterVersionCache {
 
 export async function ensureSuitableKubectl(kubectl: Kubectl, shell: Shell, host: Host, signal?: AbortSignal): Promise<string | undefined> {
     throwIfAborted(signal);
+    if (shell.homeAsync) {
+        const home = await shell.homeAsync(signal);
+        throwIfAborted(signal);
+        // Installation helpers still consume a synchronous Shell. Resolve HOME
+        // once within the cancellation scope, rather than probing WSL repeatedly.
+        shell = { ...shell, home: () => home };
+    }
     if (!(await fs.existsAsync(getBasePath(shell)))) {
         throwIfAborted(signal);
         await mkdirp(getBasePath(shell));
@@ -109,8 +116,8 @@ function kubectlVersionPath(shell: Shell, serverVersion: string): string | undef
     return path.join(getBasePath(shell), serverVersion, binPath);
 }
 
-async function ensureCacheIsForCurrentKubeconfig(): Promise<void> {
-    const kubeconfigHashText = await getKubeconfigPathHash();
+async function ensureCacheIsForCurrentKubeconfig(signal?: AbortSignal): Promise<void> {
+    const kubeconfigHashText = await getKubeconfigPathHash(signal);
     if (!kubeconfigHashText) {
         AUTO_VERSION_CACHE.update({ derivedFromKubeconfig: undefined, versions: {} });
         return;
@@ -121,8 +128,8 @@ async function ensureCacheIsForCurrentKubeconfig(): Promise<void> {
     }
 }
 
-async function getKubeconfigPathHash(): Promise<string | undefined> {
-    const kubeconfigPath = getKubeconfigPath();
+async function getKubeconfigPathHash(signal?: AbortSignal): Promise<string | undefined> {
+    const kubeconfigPath = await getKubeconfigPathAsync(signal);
     const kubeconfigFilePath = kubeconfigPath.pathType === "host" ? kubeconfigPath.hostPath : kubeconfigPath.wslPath;
 
     // TODO: fs.existsAsync looks in the host filesystem, even in the case of a WSL path. This needs fixing to handle
@@ -144,7 +151,7 @@ async function getKubeconfigPathHash(): Promise<string | undefined> {
 }
 
 async function getServerVersion(kubectl: Kubectl, context: string, signal?: AbortSignal): Promise<string | undefined> {
-    await ensureCacheIsForCurrentKubeconfig();
+    await ensureCacheIsForCurrentKubeconfig(signal);
     throwIfAborted(signal);
     const cachedVersions = await AUTO_VERSION_CACHE.get();
     if (cachedVersions.versions[context]) {

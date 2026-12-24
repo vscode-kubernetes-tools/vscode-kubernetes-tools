@@ -17,6 +17,7 @@ suite('Process security', () => {
         const kill = sandbox.stub(process, 'kill').throws(Object.assign(new Error('gone'), { code: 'ESRCH' }));
         try {
             spawnCommand({ executable: '/bin/true', args: [] }, true);
+            child.emit('close', 0);
             assert.strictEqual(spawn.firstCall.args[2]?.detached, true);
             await terminateProcessTree(child as unknown as childProcesses.ChildProcess);
             await clock.tickAsync(5000);
@@ -85,6 +86,86 @@ suite('Process security', () => {
         assert.strictEqual(result.code, 0);
         assert.strictEqual(result.stderr, '');
         assert.deepStrictEqual(JSON.parse(result.stdout), values);
+    });
+
+    test('owned POSIX escalation waits for close after SIGKILL', async () => {
+        const sandbox = sinon.createSandbox();
+        const clock = sandbox.useFakeTimers();
+        const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null, signalCode: null, kill: sandbox.stub() });
+        sandbox.stub(process, 'platform').value('linux');
+        sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
+        const kill = sandbox.stub(process, 'kill').returns(true);
+        try {
+            const owned = spawnCommand({ executable: '/tool', args: [] }, true);
+            let completed = false;
+            const cleanup = terminateProcessTree(owned).then(() => { completed = true; });
+            await clock.tickAsync(2000);
+            sinon.assert.calledWithExactly(kill, -424242, 'SIGKILL');
+            assert.strictEqual(completed, false);
+            child.emit('close', null, 'SIGKILL');
+            await cleanup;
+            assert.strictEqual(child.listenerCount('close'), 0);
+        } finally { sandbox.restore(); }
+    });
+
+    test('pipeline destination throw waits for source cleanup and owns pending source errors', async () => {
+        const sandbox = sinon.createSandbox();
+        const source = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: sandbox.stub().returns(true) });
+        sandbox.stub(process, 'platform').value('linux');
+        const spawn = sandbox.stub(childProcesses, 'spawn');
+        spawn.onFirstCall().returns(source as unknown as childProcesses.ChildProcess);
+        spawn.onSecondCall().throws(new Error('destination launch failed'));
+        try {
+            let settled = false;
+            const outcome = executeCommandPiped({ executable: '/source', args: [] }, { executable: '/destination', args: [] }, undefined, undefined, new AbortController().signal)
+                .then(() => { settled = true; return undefined; }, (error: Error) => { settled = true; return error; });
+            source.emit('error', new Error('late source failure'));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            assert.strictEqual(settled, false);
+            source.emit('close', null);
+            assert.match((await outcome)!.message, /destination launch failed/);
+            sinon.assert.calledOnce(source.kill);
+        } finally { sandbox.restore(); }
+    });
+
+    test('reports incomplete group cleanup when an exited leader never closes its pipes', async () => {
+        const sandbox = sinon.createSandbox();
+        const clock = sandbox.useFakeTimers();
+        const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: 0, signalCode: null, kill: sandbox.stub() });
+        sandbox.stub(process, 'platform').value('linux');
+        sandbox.stub(childProcesses, 'spawn').returns(child as unknown as childProcesses.ChildProcess);
+        const kill = sandbox.stub(process, 'kill').throws(Object.assign(new Error('gone'), { code: 'ESRCH' }));
+        try {
+            const owned = spawnCommand({ executable: '/tool', args: [] }, true);
+            const cleanup = terminateProcessTree(owned);
+            const checked = assert.rejects(cleanup, /cleanup timed out waiting for close/);
+            await clock.tickAsync(2000);
+            await checked;
+            assert.strictEqual(terminateProcessTree(owned), cleanup);
+            sinon.assert.calledOnceWithExactly(kill, -424242, 'SIGTERM');
+            child.emit('close', 0);
+            assert.strictEqual(child.listenerCount('close'), 0);
+        } finally { sandbox.restore(); }
+    });
+
+    test('Windows pipeline resolution failure terminates the already started supervisor', async function () {
+        if (process.platform !== 'win32') { this.skip(); }
+        this.timeout(15000);
+        const spawn = sinon.spy(childProcesses, 'spawn');
+        try {
+            await assert.rejects(executeCommandPiped({
+                executable: process.execPath,
+                args: ['-e', 'setInterval(()=>{},1000)'],
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            }, { executable: `missing-pipeline-target-${process.pid}`, args: [], env: { PATH: '' } },
+            undefined, undefined, new AbortController().signal), /Unable to resolve Windows executable/);
+            const source = spawn.firstCall.returnValue;
+            assert.ok(source.exitCode !== null || source.signalCode !== null);
+            sinon.assert.calledOnce(spawn);
+        } finally {
+            if (spawn.firstCall) { await terminateProcessTree(spawn.firstCall.returnValue); }
+            spawn.restore();
+        }
     });
 
     test('cancels a running foreground probe and waits for process cleanup', async () => {

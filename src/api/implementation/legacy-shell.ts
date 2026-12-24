@@ -37,13 +37,13 @@ export function executeLegacyShellCommand(prefix: readonly string[], command: st
                 executable: shell.executable, args: shell.args, cwd: options.cwd, env: shell.env,
             }, shell.windowsVerbatimArguments, 'legacy-output');
         } else if (options.wslExecutable) {
-            child = spawn(options.wslExecutable, shell.args, spawnOptions);
+            child = spawn(options.wslExecutable, shell.args, { ...spawnOptions, shell: false });
         } else {
             // Make the interpreter and -c boundary explicit: only the released
             // caller command is shell syntax. Launcher paths are positional data.
             const [flag, script, ...positional] = shell.args;
             if (flag !== '-c') { throw new Error('Invalid POSIX compatibility invocation.'); }
-            child = spawn('/bin/sh', ['-c', script, ...positional], spawnOptions);
+            child = spawn('/bin/sh', ['-c', script, ...positional], { ...spawnOptions, shell: false });
         }
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
