@@ -76,7 +76,9 @@
 			"patterns": [
 				{"include": "#keywords"},
 				{"include": "#variables"},
+				{"include": "#chars"},
 				{"include": "#strings"},
+				{"include": "#raw-strings"},
 				{"include": "#operators"},
 				{"include": "#values"},
 				{"include": "#support"},
@@ -90,6 +92,15 @@
 				"match": "\\b(if|else|range|define|template|include|end|block|with)\\b"
 			}
 			]
+		},
+		"chars": {
+			"name": "string.quoted.rune.helm",
+			"match": "'(?:[^'\\\\\\n]|\\\\(?:[abfnrtv\\\\'\"]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3}))'"
+		},
+		"raw-strings": {
+			"name": "string.quoted.raw.helm",
+			"begin": "`",
+			"end": "`"
 		},
 		"strings": {
 			"name": "string.quoted.double.helm",
@@ -225,7 +236,7 @@
 							"include": "#flow-scalar-plain-out-implicit-type"
 						},
 						{
-							"begin": "(?x)\n                                  [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                                | [?:-] \\S\n                            ",
+							"begin": "(?x)\n                                  [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                                | [?:-] (?=\\S)\n                            ",
 							"beginCaptures": {
 								"0": {
 									"name": "entity.name.tag.yaml"
@@ -247,7 +258,8 @@
 			]
 		},
 		"block-scalar": {
-			"begin": "(?:(\\|)|(>))([1-9])?([-+])?(.*\\n?)",
+			"comment": "The header is parsed with nested rules, not captures, so a template action in it can continue on the next lines.",
+			"begin": "(?:(\\|)|(>))([1-9])?([-+])?",
 			"beginCaptures": {
 				"1": {
 					"name": "punctuation.definition.block.scalar.literal.yaml"
@@ -260,25 +272,43 @@
 				},
 				"4": {
 					"name": "support.other.chomping-indicator.yaml"
-				},
-				"5": {
-					"patterns": [
-						{
-							"include": "#comment"
-						},
-						{
-							"match": ".+",
-							"name": "invalid.illegal.expected-comment-or-newline.yaml"
-						}
-					]
 				}
 			},
-			"end": "^(?=\\S)|(?!\\G)",
+			"end": "^",
 			"patterns": [
 				{
-					"begin": "^([ ]+)(?! )",
-					"end": "^(?!\\1|\\s*$)",
-					"name": "string.unquoted.block.yaml"
+					"begin": "\\n",
+					"end": "^(?=\\S)|^(?!\\G)",
+					"patterns": [
+						{
+							"begin": "^([ ]+)(?! )",
+							"end": "^(?!\\1|\\s*$)",
+							"name": "string.unquoted.block.yaml"
+						},
+						{
+							"begin": "(?!^)(?=[\\s\\S])",
+							"end": "^",
+							"patterns": [
+								{
+									"include": "$self"
+								}
+							]
+						}
+					]
+				},
+				{
+					"begin": "(?<=[ \\t])#",
+					"beginCaptures": {
+						"0": {
+							"name": "punctuation.definition.comment.yaml"
+						}
+					},
+					"end": "(?=\\n)",
+					"name": "comment.line.number-sign.yaml"
+				},
+				{
+					"match": "\\S(?:(?!\\{\\{).)*",
+					"name": "invalid.illegal.expected-comment-or-newline.yaml"
 				}
 			]
 		},
@@ -619,7 +649,7 @@
 					"include": "#flow-scalar-plain-out-implicit-type"
 				},
 				{
-					"begin": "(?x)\n                          [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                        | [?:-] \\S\n                    ",
+					"begin": "(?x)\n                          [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                        | [?:-] (?=\\S)\n                    ",
 					"end": "(?x)\n                        (?=\n                              \\s* $\n                            | \\s+ \\#\n                            | \\s* : (\\s|$)\n                        )\n                    ",
 					"name": "string.unquoted.plain.out.yaml"
 				}
@@ -762,7 +792,7 @@
 		"prototype": {
 			"patterns": [
 				{
-					"include": "#comment"
+					"include": "#yaml-comment"
 				},
 				{
 					"include": "#property"
