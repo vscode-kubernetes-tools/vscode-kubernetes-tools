@@ -157,6 +157,42 @@ next: value`;
         assert.ok(scopes[4][0].includes('entity.name.tag.yaml'), 'the next key keeps its scope');
     });
 
+    test("braces in strings or comments don't end a block scalar's header early", () => {
+        for (const header of [
+            '| {{ print "}}"\n  | nindent 2 }}',
+            '| {{ print `}}`\n  | nindent 2 }}',
+            '| {{ .Values.x }} {{ print "}}"\n  | nindent 2 }} # why',
+            '| # see {{ .Values.x\n  | quote }} here',
+            '| # see {{ print "}}"\n  | quote }} here',
+        ]) {
+            const text = `script: ${header}\n  echo hi\nnext: value`;
+            const scopes = scopesAt(text);
+            const continuation = text.split('\n')[1];
+            const close = continuation.indexOf('}}') + 2;
+            for (let i = 0; i < close; i++) {
+                assert.ok(scopes[1][i].includes(ACTION), `'${header}': continuation col ${i + 1}`);
+            }
+            if (close < continuation.length) {
+                assert.ok(!scopes[1][close].includes(ACTION), `'${header}': the action closes`);
+                assert.ok(scopes[1][continuation.length - 1].includes('comment.line.number-sign.yaml'), `'${header}': the comment continues`);
+            }
+            assert.ok(scopes[2][2].includes('string.unquoted.block.yaml'), `'${header}': the content is a block scalar`);
+            assert.ok(scopes[3][0].includes('entity.name.tag.yaml'), `'${header}': the next key keeps its scope`);
+        }
+    });
+
+    test("a key after a block scalar that holds only a column-0 action stays a key", () => {
+        const text = 'data:\n  script: |\n{{ include "x" . | indent 4 }}\n  next: value';
+        assertActionsHighlighted(text);
+        assert.ok(scopesAt(text)[3][2].includes('entity.name.tag.yaml'));
+    });
+
+    test("a block scalar can start with a blank line", () => {
+        const scopes = scopesAt('data:\n  script: |\n\n    echo hi\n  next: value');
+        assert.ok(scopes[3][4].includes('string.unquoted.block.yaml'));
+        assert.ok(scopes[4][2].includes('entity.name.tag.yaml'));
+    });
+
     test("backtick raw strings keep braces inside them", () => {
         const text = 'alert: {{ `{{ $labels.instance }} is down` }}';
         const scopes = scopesAt(text);
