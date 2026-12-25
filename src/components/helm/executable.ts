@@ -1,9 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import type { ChildProcess } from 'child_process';
+import type { ChildProcess } from '../../process';
 import { execPath, isWindowsCommandScript } from '../../binutil';
 import { CommandInvocation, executeCommand, ProcessResult } from '../../process';
 import type { Shell } from '../../shell';
+import { wslTerminalEnvironment } from '../../wsl';
 
 export type HelmCommandExecutor = typeof executeCommand;
 
@@ -23,7 +24,8 @@ export function helmCommandInvocation(
     const execOpts = shell.execOpts();
     const cwd = cwdOverride || execOpts.cwd;
     if (useWsl) {
-        const wsl = windowsSystemExecutable('wsl.exe', execOpts.env);
+        const environment = wslTerminalEnvironment(execOpts.env || process.env);
+        const wsl = windowsSystemExecutable('wsl.exe', environment);
         if (!wsl || !path.posix.isAbsolute(helm.path)) {
             throw new Error('Unable to find a safe WSL Helm executable.');
         }
@@ -31,7 +33,7 @@ export function helmCommandInvocation(
             executable: wsl,
             args: ['--exec', helm.path, ...(helm.argsPrefix || []), ...args],
             cwd,
-            env: execOpts.env,
+            env: environment,
         };
     }
 
@@ -152,7 +154,11 @@ async function resolveWslHelmExecutable(
             { path: configuredExecutable } : undefined;
     }
 
-    const found = await executeWsl(wsl, ['/usr/bin/which', 'helm'], cwd, environment, execute);
+    const found = await executeWsl(wsl, [
+        '/bin/sh', '-c',
+        'exec /usr/bin/env VSCODE_KUBERNETES_TOOL="$1" "${SHELL:-/bin/sh}" -c \'which -- "$VSCODE_KUBERNETES_TOOL"\'',
+        'vscode-kubernetes-which', 'helm',
+    ], cwd, environment, execute);
     const alias = found.code === 0 ? singleAbsoluteWslPath(found.stdout) : undefined;
     if (!alias) {
         return undefined;

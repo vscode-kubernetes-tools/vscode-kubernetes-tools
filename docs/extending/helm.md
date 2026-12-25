@@ -1,8 +1,8 @@
 # Invoking `helm`
 
 The Kubernetes extension provides an API to invoke the Helm command line.
-As with `kubectl`, you can of course invoke `helm` directly using a library
-such as `shelljs`, but using the API gives your users a consistent user
+As with `kubectl`, you can invoke `helm` directly with a process API that keeps
+the executable and arguments separate, but using the API gives your users a consistent user
 experience, for example in terms of error handling or offering to install
 it if missing.
 
@@ -10,6 +10,10 @@ To invoke `helm` through the extension API:
 
 * Request the Kubernetes extension's Helm API
 * Call the `invokeCommand` method passing the desired `helm` command and arguments
+
+The released v1 API accepts one command string for compatibility. Do not insert
+untrusted chart, release, repository, or path values into that string. Prefer an
+argument-array API when available.
 
 `invokeCommand` returns a promise, which resolves to either:
 
@@ -37,5 +41,4 @@ async function installChart() {
     await vscode.window.showInformationMessage('Chart has been installed');
 }
 ```
-
 

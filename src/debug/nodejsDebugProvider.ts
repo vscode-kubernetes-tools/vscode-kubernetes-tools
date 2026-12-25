@@ -18,7 +18,7 @@ const debuggerType = 'nodejs';
 
 export class NodejsDebugProvider implements IDebugProvider {
     remoteRoot: string | undefined;
-    shell: string = "";
+    containerShell: string = "";
 
     public getDebuggerType(): string {
         return debuggerType;
@@ -67,7 +67,7 @@ export class NodejsDebugProvider implements IDebugProvider {
     }
 
     public async resolvePortsFromContainer(kubectl: Kubectl, pod: string, podNamespace: string, container: string): Promise<PortInfo | undefined> {
-        this.shell = await suggestedShellForContainer(kubectl, pod, podNamespace, container);
+        this.containerShell = await suggestedShellForContainer(kubectl, pod, podNamespace, container);
         const inspectModeResult = await this.setNodeInspectMode(kubectl, pod, podNamespace, container);
         if (!inspectModeResult) {
             kubeChannel.showOutput('Unable to set Node.js in the container to inspect mode.');
@@ -83,7 +83,7 @@ export class NodejsDebugProvider implements IDebugProvider {
     async setNodeInspectMode(kubectl: Kubectl, pod: string, podNamespace: string, container: string): Promise<boolean> {
         kubeChannel.showOutput('Switching node to debug mode in container');
         // sending SIGUSR1 to a Node.js process will set it in debug (inspect) mode. See https://nodejs.org/en/docs/guides/debugging-getting-started/#enable-inspector
-        const execCmd = containerExecArgs(pod, podNamespace, container, [this.shell, '-c', 'kill -s USR1 1']);
+        const execCmd = containerExecArgs(pod, podNamespace, container, [this.containerShell, '-c', 'kill -s USR1 1']);
         const execResult = await kubectl.invokeCommandArgs(execCmd);
         return ExecResult.succeeded(execResult);
     }
@@ -91,7 +91,7 @@ export class NodejsDebugProvider implements IDebugProvider {
     async tryGetRemoteRoot(kubectl: Kubectl, podName: string, podNamespace: string | undefined, containerName: string | undefined): Promise<string | undefined> {
         if (config.getNodejsAutoDetectRemoteRoot()) {
             kubeChannel.showOutput("Trying to detect remote root.");
-            const execCmd = containerExecArgs(podName, podNamespace, containerName, [this.shell, '-c', 'readlink /proc/1/cwd']);
+            const execCmd = containerExecArgs(podName, podNamespace, containerName, [this.containerShell, '-c', 'readlink /proc/1/cwd']);
             const execResult = await kubectl.invokeCommandArgs(execCmd);
             if (ExecResult.succeeded(execResult)) {
                 const remoteRoot = execResult.stdout.replace(/(\r\n|\n|\r)/gm, '');

@@ -1,5 +1,3 @@
-/* eslint-disable camelcase */
-
 import * as vscode from 'vscode';
 import { KUBERNETES_EXPLORER_NODE_CATEGORY } from "../../../components/clusterexplorer/explorer";
 import { ExplorerExtender, ExplorerUICustomizer } from "../../../components/clusterexplorer/explorer.extension";

@@ -2,8 +2,8 @@
 
 The Kubernetes extension uses the `kubectl` command line tool, and if you're building
 on top of it then we expect that you'll need to invoke `kubectl` quite a lot too!
-Of course, you can always invoke `kubectl` directly using a library such as `shelljs`,
-but in order to provide a consistent user experience, the Kubernetes extension
+You can invoke `kubectl` directly with a process API that accepts an executable and
+argument array, but in order to provide a consistent user experience, the Kubernetes extension
 provides an API through which you can run `kubectl` using the same code paths as
 the extension.  This means your tool participates in:
 
@@ -15,6 +15,10 @@ To invoke `kubectl` through the extension API:
 
 * Request the Kubernetes extension's Kubectl API
 * Call the `invokeCommand` method passing the desired `kubectl` command and arguments
+
+The released v1 API accepts one command string for compatibility. Avoid inserting
+untrusted values into that string. Prefer a versioned argument-array API when one
+is available, or launch `kubectl` directly with separate arguments.
 
 `invokeCommand` returns a promise, which resolves to either:
 
@@ -31,6 +35,7 @@ async function cordonNode(nodeId: string) {
     if (!kubectl.available) {
         return;
     }
+    // nodeId must be validated before using the legacy v1 command-string API.
     const result = await kubectl.api.invokeCommand(`cordon ${nodeId}`);
 
     if (!result || result.code !== 0) {

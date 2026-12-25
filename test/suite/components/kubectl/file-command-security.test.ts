@@ -32,16 +32,25 @@ suite('File command security', () => {
     });
 
     test('surfaces WSL path conversion failures', async () => {
+        const previousSystemRoot = process.env.SystemRoot;
+        process.env.SystemRoot = 'C:\\Windows';
         const execute = sinon.stub().resolves({ code: 1, stdout: '', stderr: 'wslpath failed' });
-
-        await assert.rejects(
-            () => hostPathToWsl('C:\\work dir\\manifest.yaml', execute),
-            /Unable to convert the Windows path for WSL\./
-        );
-        sinon.assert.calledOnceWithExactly(execute, {
-            executable: 'wsl.exe',
-            args: ['--exec', 'wslpath', '-a', '-u', 'C:\\work dir\\manifest.yaml'],
-        });
+        try {
+            await assert.rejects(
+                () => hostPathToWsl('C:\\work dir\\manifest.yaml', execute),
+                /Unable to convert the Windows path for WSL\./
+            );
+            sinon.assert.calledOnceWithExactly(execute, {
+                executable: 'C:\\Windows\\System32\\wsl.exe',
+                args: ['--exec', 'wslpath', '-a', '-u', 'C:\\work dir\\manifest.yaml'],
+            });
+        } finally {
+            if (previousSystemRoot === undefined) {
+                delete process.env.SystemRoot;
+            } else {
+                process.env.SystemRoot = previousSystemRoot;
+            }
+        }
     });
 
     test('invokes a file command through the argv API', async () => {

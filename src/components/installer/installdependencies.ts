@@ -16,7 +16,7 @@ const minikube = minikubeCreate(host, fs, shell);
 export async function installDependencies() {
     // TODO: gosh our binchecking is untidy
     const gotKubectl = await kubectl.ensurePresent({ silent: true });
-    const gotHelm = helmexec.ensureHelm(helmexec.EnsureMode.Silent);
+    const gotHelm = await helmexec.ensureHelmForArgs(helmexec.EnsureMode.Silent);
     const gotMinikube = await minikube.checkPresent(MinikubeCheckPresentMode.Silent);
 
     const warn = (m: string) => kubeChannel.showOutput(m);

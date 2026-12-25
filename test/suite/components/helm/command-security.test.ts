@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import childProcesses = require('child_process');
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -181,8 +182,20 @@ suite('Helm command security', () => {
             executable: 'C:\\Windows\\System32\\wsl.exe',
             args: ['--exec', '/opt/Helm Tools/helm', 'show', 'repo/chart;$(marker)'],
             cwd: '/workspace path',
-            env: { PATH: '/usr/bin', SystemRoot: 'C:\\Windows' },
+            env: { PATH: '/usr/bin', SystemRoot: 'C:\\Windows', WSLENV: 'KUBECONFIG/u' },
         });
+    });
+
+    test('install, rollback and uninstall share the selected guest kubeconfig without mutating WSLENV', async () => {
+        const environment = { SystemRoot: 'C:\\Windows', KUBECONFIG: '/home/user/.kube/selected', WSLENV: 'OTHER/u:KUBECONFIG/p:KEEP' };
+        const shell = { ...fakeShell(false), execOpts: () => ({ env: environment }) };
+        const execute = sinon.stub().resolves({ code: 0, stdout: '', stderr: '' });
+        for (const args of [['install', 'api', 'repo/chart'], ['rollback', 'api', '1'], ['uninstall', 'api']]) {
+            await executeHelmCommand({ path: '/usr/bin/helm' }, args, shell, true, execute);
+            assert.deepStrictEqual(execute.lastCall.args[0].args, ['--exec', '/usr/bin/helm', ...args]);
+            assert.deepStrictEqual(execute.lastCall.args[0].env, { ...environment, WSLENV: 'OTHER/u:KEEP:KUBECONFIG/u' });
+        }
+        assert.strictEqual(environment.WSLENV, 'OTHER/u:KUBECONFIG/p:KEEP');
     });
 
     test('rejects native Windows command scripts', () => {
@@ -311,7 +324,11 @@ suite('Helm command security', () => {
         assert.deepStrictEqual(helm, { path: '/opt/helm/bin/helm' });
         sinon.assert.calledWithExactly(execute.getCall(0), {
             executable: 'C:\\Windows\\System32\\wsl.exe',
-            args: ['--exec', '/usr/bin/which', 'helm'],
+            args: [
+                '--exec', '/bin/sh', '-c',
+                'exec /usr/bin/env VSCODE_KUBERNETES_TOOL="$1" "${SHELL:-/bin/sh}" -c \'which -- "$VSCODE_KUBERNETES_TOOL"\'',
+                'vscode-kubernetes-which', 'helm',
+            ],
             cwd: '/workspace path',
             env: { PATH: '/usr/bin', SystemRoot: 'C:\\Windows' },
         });
@@ -319,6 +336,40 @@ suite('Helm command security', () => {
             helmCommandInvocation(helm!, ['version'], fakeShell(false), true).args,
             ['--exec', '/opt/helm/bin/helm', 'version']
         );
+    });
+
+    test('discovers WSL Helm through the initialized guest shell before pinning it', async function () {
+        if (process.platform === 'win32' || !fs.existsSync('/bin/zsh')) {
+            this.skip();
+        }
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'helm-wsl-discovery-'));
+        const bin = path.join(directory, 'bin');
+        fs.mkdirSync(bin);
+        fs.writeFileSync(path.join(directory, '.zshenv'), 'export PATH="$VSCODE_TEST_HELM_DIR:$PATH"\n');
+        const alias = path.join(bin, 'helm');
+        fs.writeFileSync(alias, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        const execute = sinon.stub();
+        execute.onCall(0).callsFake(async (invocation) => {
+            const result = childProcesses.spawnSync(invocation.args[1], invocation.args.slice(2), {
+                encoding: 'utf8',
+                shell: false,
+                env: { ...process.env, SHELL: '/bin/zsh', ZDOTDIR: directory, VSCODE_TEST_HELM_DIR: bin, PATH: '/usr/bin:/bin' },
+            });
+            return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+        });
+        execute.onCall(1).resolves({ code: 0, stdout: `${alias}\n`, stderr: '' });
+        execute.onCall(2).resolves({ code: 0, stdout: '', stderr: '' });
+        execute.onCall(3).resolves({ code: 0, stdout: `${bin}\n`, stderr: '' });
+        execute.onCall(4).resolves({ code: 0, stdout: '/workspace path\n', stderr: '' });
+
+        try {
+            assert.deepStrictEqual(
+                await resolveHelmExecutableForExecution(undefined, fakeShell(false), true, execute),
+                { path: alias }
+            );
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
     });
 
     test('rejects WSL UNC paths before invoking wslpath', async () => {
@@ -389,10 +440,6 @@ function fakeShell(windows: boolean, whichResult: string | null = null, cwd = '/
         combinePath: () => '',
         fileUri: () => { throw new Error('not used'); },
         execOpts: () => ({ cwd, env: { PATH: pathValue, SystemRoot: 'C:\\Windows' } }),
-        exec: async () => undefined,
-        execStreaming: async () => undefined,
-        execCore: async () => ({ code: 0, stdout: '', stderr: '' }),
-        unquotedPath: (value) => value,
         which: () => whichResult,
         cat: () => '',
         ls: () => [],

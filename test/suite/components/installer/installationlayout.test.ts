@@ -1,6 +1,8 @@
 import assert = require("assert");
+import * as os from 'os';
 import * as sinon from 'sinon';
 import { platformArch } from "../../../../src/components/installer/installationlayout";
+import * as processApi from '../../../../src/process';
 
 suite("Installation layout", () => {
     suite("platformArch method", () => {
@@ -71,6 +73,11 @@ suite("Installation layout", () => {
         test("...Rosetta uses the Darwin kernel architecture", () => {
             sandbox.stub(process, 'arch').value('x64');
             assert.strictEqual(platformArch('darwin', 'arm64'), 'arm64');
+        });
+
+        test("...falls back when the Darwin kernel probe fails", () => {
+            sandbox.stub(processApi, 'executeCommandSync').returns({ code: 1, stdout: '', stderr: 'failed' });
+            assert.strictEqual(platformArch('darwin'), os.machine() === 'arm64' ? 'arm64' : 'amd64');
         });
 
     });

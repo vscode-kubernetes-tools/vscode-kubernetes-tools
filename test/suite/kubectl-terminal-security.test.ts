@@ -466,7 +466,7 @@ suite('Kubectl terminal security', () => {
         kubectl.dispose();
     });
 
-    test('creates legacy terminals only after revision-stable discovery', async () => {
+    test('resolves the v1 launcher only after revision-stable discovery', async () => {
         sandbox.stub(config, 'getUseWsl').returns(true);
         let configuredPath = '/old/kubectl';
         sandbox.stub(config, 'getToolPath').callsFake(() => configuredPath);
@@ -476,31 +476,31 @@ suite('Kubectl terminal security', () => {
         const execute = sandbox.stub(processApi, 'executeCommand');
         execute.withArgs(sinon.match.hasNested('args[3]', '/old/kubectl')).returns(oldExists);
         execute.withArgs(sinon.match.hasNested('args[3]', '/new/kubectl')).resolves({ code: 0, stdout: '', stderr: '' });
-        const sendText = sinon.stub();
-        const createTerminal = sinon.stub().returns({ processId: Promise.resolve(1), sendText, show: sinon.stub(), dispose: sinon.stub() });
-        const host = fakeHost(createTerminal, undefined, (listener) => {
-            configurationChanged = listener;
-            return { dispose: sinon.stub() };
-        });
         const kubectl = create(
             config.KubectlVersioning.UserProvided,
-            host,
+            fakeHost(sinon.stub(), undefined, (listener) => {
+                configurationChanged = listener;
+                return { dispose: sinon.stub() };
+            }),
             fakeFs(),
             fakeShell(false, { SystemRoot: 'C:\\Windows' })
         );
 
-        const launch = kubectl.invokeInNewTerminal('get pods', 'kubectl');
+        const resolution = kubectl.resolveLegacyCommand();
         await new Promise<void>((resolve) => setImmediate(resolve));
-        sinon.assert.notCalled(createTerminal);
         configuredPath = '/new/kubectl';
         configurationChanged({ affectsConfiguration: (section) => section === 'vscode-kubernetes.kubectl-path' });
         resolveOld({ code: 0, stdout: '', stderr: '' });
-        await launch;
 
-        sinon.assert.calledOnce(createTerminal);
-        sinon.assert.calledOnceWithExactly(sendText, 'kubectl get pods');
+        assert.deepStrictEqual(await resolution, {
+            prefix: ['/new/kubectl'],
+            cwd: '/workspace',
+            env: { SystemRoot: 'C:\\Windows', WSLENV: 'KUBECONFIG/u' },
+            wslExecutable: 'C:\\Windows\\System32\\wsl.exe',
+        });
         kubectl.dispose();
     });
+
 });
 
 function fakeHost(
@@ -542,10 +542,6 @@ function fakeShell(windows: boolean, env: NodeJS.ProcessEnv = {}): Shell {
         combinePath: () => '',
         fileUri: () => { throw new Error('unused'); },
         execOpts: () => ({ cwd: '/workspace', env }),
-        exec: async () => undefined,
-        execStreaming: async () => undefined,
-        execCore: async () => ({ code: 0, stdout: '', stderr: '' }),
-        unquotedPath: (value) => value,
         which: () => null,
         cat: () => '',
         ls: () => [],

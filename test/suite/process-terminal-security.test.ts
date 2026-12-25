@@ -135,13 +135,16 @@ suite('Process output terminal security', () => {
     });
 
     test('uses an authenticated loopback channel and keeps child data out of terminal options', async () => {
+        // Include punctuation outside the token's base64url alphabet so a random
+        // authentication token cannot accidentally match this child-only value.
+        const childOnlyValue = 'child-only:environment-value!';
         const args = ['get', 'pod/${env:SECRET};$(marker)', '--namespace', 'team-a', '-o', 'wide'];
         const launch = await createProcessTerminalLaunch({
             name: 'Kubernetes Get',
             executable: '/opt/Kube Tools/kubectl',
             args,
             cwd: '/workspace path',
-            env: { ...process.env, INCLUDED: 'yes', OMITTED: undefined },
+            env: { ...process.env, INCLUDED: childOnlyValue, OMITTED: undefined },
         });
         try {
             const terminal = launch.terminalOptions;
@@ -186,7 +189,7 @@ suite('Process output terminal security', () => {
             assert.match(terminal.env!.VSCODE_KUBERNETES_PROCESS_TOKEN!, /^[A-Za-z0-9_-]{43}$/);
             assert.strictEqual(terminal.env!.INCLUDED, undefined);
             assert.ok(!runnerArgs.join('').includes('/opt/Kube Tools/kubectl'));
-            assert.ok(!JSON.stringify(terminal.env).includes('yes'));
+            assert.ok(!JSON.stringify(terminal.env).includes(childOnlyValue));
             assert.strictEqual(terminal.cwd, path.parse(terminal.shellPath!).root);
             assert.strictEqual(terminal.strictEnv, true);
             assert.strictEqual(terminal.isTransient, true);

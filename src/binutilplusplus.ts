@@ -1,16 +1,14 @@
 import * as rx from 'rxjs';
-import { ChildProcess } from "child_process";
+import type { ChildProcess } from "./process";
 import { Host } from './host';
 import { FS } from './fs';
-import { Shell } from './shell';
+import { Shell, getExecOptions } from './shell';
 import { getEnableSnapFlag, getToolPath, getUseWsl } from './components/config/config';
 import { Errorable } from './errorable';
-import { parseLineOutput } from './outputUtils';
-import { Dictionary } from './utils/dictionary';
 import { monitorForAuthPrompt } from './shell';
-import { CommandInvocation, executeCommand, executeCommandPiped, renderArgsForDisplay, snapPipeInvocation, spawnCommand } from './process';
+import { CommandInvocation, executeCommand, executeCommandPiped, renderArgsForDisplay, snapPipeInvocation, spawnCommand, terminateProcessTree } from './process';
 import { execPath, findBinaryPath, isWindowsCommandScript, wslBinaryPathExists } from './binutil';
-import { getWindowsSystemExecutable } from './wsl';
+import { getWindowsSystemExecutable, wslTerminalEnvironment } from './wsl';
 
 export interface ExternalBinary {
     readonly displayName: string;
@@ -157,25 +155,15 @@ export interface Context {
     readonly host: Host;
     readonly fs: FS;
     readonly shell: Shell;
-    readonly pathfinder: (() => Promise<string>) | undefined;
+    readonly pathfinder: ((signal?: AbortSignal) => Promise<string>) | undefined;
     readonly binary: ExternalBinary;
     status: FindBinaryStatus | undefined;
     readonly binaryRevision?: number;
 }
 
-async function unquotedBaseBinPath(context: Context): Promise<string> {
+async function executablePath(context: Context, signal?: AbortSignal): Promise<string> {
     if (context.pathfinder) {
-        return await context.pathfinder();
-    }
-    if (context.status && context.status.found && context.status.how === 'config') {
-        return context.status.where;
-    }
-    return context.binary.binBaseName;
-}
-
-async function executablePath(context: Context): Promise<string> {
-    if (context.pathfinder) {
-        return await context.pathfinder();
+        return await context.pathfinder(signal);
     }
     if (context.status && context.status.found && context.status.how !== 'pathfinder') {
         return context.status.where;
@@ -183,22 +171,15 @@ async function executablePath(context: Context): Promise<string> {
     return context.binary.binBaseName;
 }
 
-async function baseBinPath(context: Context): Promise<string> {
-    let binPath = await unquotedBaseBinPath(context);
-    if (binPath && binPath.includes(' ')) {
-        binPath = `"${binPath}"`;
-    }
-    return binPath;
-}
-
-async function commandInvocation(context: Context, args: readonly string[]): Promise<CommandInvocation> {
-    const executable = await executablePath(context);
+async function commandInvocation(context: Context, args: readonly string[], signal?: AbortSignal): Promise<CommandInvocation> {
+    const executable = await executablePath(context, signal);
     if (isWindowsCommandScript(context.shell, executable)) {
         throw new Error(`Configured ${context.binary.displayName} path '${executable}' is a command script; configure an .exe path for shell-free execution.`);
     }
-    const execOpts = context.shell.execOpts();
+    const execOpts = await getExecOptions(context.shell, signal);
     if (getUseWsl()) {
-        const wsl = getWindowsSystemExecutable('wsl.exe', execOpts.env || process.env);
+        const environment = wslTerminalEnvironment(execOpts.env || process.env);
+        const wsl = getWindowsSystemExecutable('wsl.exe', environment);
         if (!wsl) {
             throw new Error('Unable to find the Windows system WSL executable.');
         }
@@ -206,7 +187,7 @@ async function commandInvocation(context: Context, args: readonly string[]): Pro
             executable: wsl,
             args: ['--exec', executable, ...args],
             cwd: execOpts.cwd,
-            env: execOpts.env,
+            env: environment,
         };
     }
     return {
@@ -221,53 +202,37 @@ type CommandResolution =
     { readonly found: false; readonly findResult: FindBinaryStatus } |
     { readonly found: true; readonly invocation: CommandInvocation; readonly revision: number | undefined };
 
-async function resolveCommandInvocation(context: Context, args: readonly string[]): Promise<CommandResolution> {
+async function resolveCommandInvocation(context: Context, args: readonly string[], signal?: AbortSignal): Promise<CommandResolution> {
     while (true) {
+        throwIfAborted(signal);
         const revision = context.binaryRevision;
-        const findResult = await findBinary(context);
+        const findResult = await findBinary(context, signal);
+        throwIfAborted(signal);
         if (revision !== context.binaryRevision) {
             continue;
         }
         if (!findResult.found) {
             return { found: false, findResult };
         }
-        const invocation = await commandInvocation(context, args);
+        const invocation = await commandInvocation(context, args, signal);
+        throwIfAborted(signal);
         if (revision === context.binaryRevision) {
             return { found: true, invocation, revision };
         }
     }
 }
 
-type LegacyBinaryResolution =
-    { readonly found: false; readonly findResult: FindBinaryStatus } |
-    { readonly found: true; readonly bin: string; readonly revision: number | undefined };
-
-async function resolveLegacyBinary(context: Context): Promise<LegacyBinaryResolution> {
-    while (true) {
-        const revision = context.binaryRevision;
-        const findResult = await findBinary(context);
-        if (revision !== context.binaryRevision) {
-            continue;
-        }
-        if (!findResult.found) {
-            return { found: false, findResult };
-        }
-        const bin = await baseBinPath(context);
-        if (revision === context.binaryRevision) {
-            return { found: true, bin, revision };
-        }
-    }
-}
-
 // This is silent - just caching over findBinaryCore
-export async function findBinary(context: Context): Promise<FindBinaryStatus> {
+export async function findBinary(context: Context, signal?: AbortSignal): Promise<FindBinaryStatus> {
     while (true) {
+        throwIfAborted(signal);
         if (context.status && context.status.found) {
             return context.status;
         }
 
         const revision = context.binaryRevision;
-        const fbr = await findBinaryCore(context);
+        const fbr = await findBinaryCore(context, signal);
+        throwIfAborted(signal);
         if (revision !== context.binaryRevision) {
             continue;
         }
@@ -279,7 +244,7 @@ export async function findBinary(context: Context): Promise<FindBinaryStatus> {
 }
 
 // This is silent: tells us whether we can find the required binary
-async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
+async function findBinaryCore(context: Context, signal?: AbortSignal): Promise<FindBinaryStatus> {
     if (context.pathfinder) {
         return { found: true, how: 'pathfinder' };
     }
@@ -289,7 +254,7 @@ async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
     if (configuredPath) {
         // Does the file exist?
         if (getUseWsl()) {
-            const found = await wslBinaryPathExists(context.shell, configuredPath);
+            const found = await wslBinaryPathExists(context.shell, configuredPath, undefined, signal);
             return { found, how: 'config', where: configuredPath };
         } else {
             const found = await context.fs.existsAsync(configuredPath);
@@ -298,46 +263,15 @@ async function findBinaryCore(context: Context): Promise<FindBinaryStatus> {
     }
 
     // No config so look on the system PATH.
-    const resolvedPath = await findBinaryPath(context.shell, context.binary.binBaseName);
+    const resolvedPath = await findBinaryPath(context.shell, context.binary.binBaseName, undefined, signal);
     return resolvedPath ? { found: true, how: 'path', where: resolvedPath } : { found: false, how: 'path' };
 }
 
-// This is silent - building block for experiences that need an input->output invoke
-export async function invokeForResult(context: Context, command: string, stdin: string | undefined): Promise<ExecResult> {
-    let resolution: LegacyBinaryResolution;
-    while (true) {
-        resolution = await resolveLegacyBinary(context);
-        if (!resolution.found) {
-            return { resultKind: 'exec-bin-not-found', execProgram: context.binary, command, findResult: resolution.findResult };
-        }
-        if (resolution.revision === context.binaryRevision) {
-            break;
-        }
-    }
-    let cmd = `${resolution.bin} ${command}`;
-    // Hack to make kubectl cmds returns the output when it is installed using snap
-    if (getEnableSnapFlag() && context.shell.isUnix()) {
-        cmd = `${cmd} | cat`;
-    }
-    const sr = await context.shell.exec(cmd, stdin);
-
-    if (!sr) {
-        return { resultKind: 'exec-failed', execProgram: context.binary, command };
-    }
-
-    if (sr.code === 0) {
-        return { resultKind: 'exec-succeeded', execProgram: context.binary, command, stdout: sr.stdout };
-    }
-
-    return { resultKind: 'exec-errored', execProgram: context.binary, command, code: sr.code, stderr: sr.stderr };
-}
-
-// Shell-free counterpart to invokeForResult. New internal callers should use this API.
-export async function invokeForResultArgs(context: Context, args: readonly string[], stdin: string | undefined): Promise<ExecResult> {
+export async function invokeForResultArgs(context: Context, args: readonly string[], stdin: string | undefined, signal?: AbortSignal): Promise<ExecResult> {
     const command = renderArgsForDisplay(args);
     try {
         while (true) {
-            const resolution = await resolveCommandInvocation(context, args);
+            const resolution = await resolveCommandInvocation(context, args, signal);
             if (!resolution.found) {
                 return { resultKind: 'exec-bin-not-found', execProgram: context.binary, command, findResult: resolution.findResult };
             }
@@ -346,8 +280,8 @@ export async function invokeForResultArgs(context: Context, args: readonly strin
             }
             const invocation = resolution.invocation;
             const result = getEnableSnapFlag() && context.shell.isUnix() ?
-                await executeCommandPiped(invocation, snapPipeInvocation(invocation, getUseWsl(), invocation.executable), stdin, monitorForAuthPrompt) :
-                await executeCommand(invocation, stdin, monitorForAuthPrompt);
+                await executeForegroundPipeline(invocation, stdin, signal) :
+                await executeForegroundCommand(invocation, stdin, signal);
             if (result.code === 0) {
                 return { resultKind: 'exec-succeeded', execProgram: context.binary, command, stdout: result.stdout };
             }
@@ -359,79 +293,23 @@ export async function invokeForResultArgs(context: Context, args: readonly strin
     }
 }
 
+function executeForegroundCommand(invocation: CommandInvocation, stdin: string | undefined, signal?: AbortSignal) {
+    return signal ? executeCommand(invocation, stdin, monitorForAuthPrompt, signal) :
+        executeCommand(invocation, stdin, monitorForAuthPrompt);
+}
+
+function executeForegroundPipeline(invocation: CommandInvocation, stdin: string | undefined, signal?: AbortSignal) {
+    const destination = snapPipeInvocation(invocation, getUseWsl(), invocation.executable);
+    return signal ? executeCommandPiped(invocation, destination, stdin, monitorForAuthPrompt, signal) :
+        executeCommandPiped(invocation, destination, stdin, monitorForAuthPrompt);
+}
+
 export interface RunningProcess {
     readonly lines: rx.Observable<string>;
     terminate(): void;
 }
 
-export async function invokeTracking(context: Context, args: string[]): Promise<RunningProcess> {
-    const linesSubject = new rx.Subject<string>();
-    let disposer: () => void;
-
-    while (true) {
-        const resolution = await resolveCommandInvocation(context, args);
-        if (!resolution.found) {
-            linesSubject.error({ resultKind: 'exec-bin-not-found', execProgram: context.binary, command: args.join(' '), findResult: resolution.findResult });
-            break;
-        }
-        if (resolution.revision !== context.binaryRevision) {
-            continue;
-        }
-        const invocation = resolution.invocation;
-
-        let pending = '';
-        const childProcess = spawnCommand(invocation);
-        monitorForAuthPrompt(childProcess);
-        childProcess.stdout?.on('data', (chunk: Buffer) => {
-            const chunkText = chunk.toString('utf8');
-            const todo = pending + chunkText;
-            const lines = todo.split('\n').map((l) => l.trim());
-            const lastIsWholeLine = todo.endsWith('\n');
-            pending = lastIsWholeLine ? '' : lines.pop()!;
-            for (const line of lines) {
-                linesSubject.next(line);
-            }
-        });
-        childProcess.on('error', (err: Error) => {
-            linesSubject.error(err);
-        });
-        childProcess.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-            if (code === 0) {
-                linesSubject.complete();
-            } else {
-                const message = `Process "${invocation.executable}" exited with code ${code}${signal ? ` (signal: ${signal})` : ''}`;
-                linesSubject.error(new Error(message));
-            }
-        });
-        disposer = () => childProcess.kill();
-        break;
-    }
-
-    return { lines: linesSubject, terminate: () => {
-            linesSubject.unsubscribe();
-            if (disposer) {
-                disposer();
-            }
-        }
-    };
-}
-
-export async function invokeBackground(context: Context, args: string[]): Promise<BackgroundExecResult> {
-    while (true) {
-        const resolution = await resolveCommandInvocation(context, args);
-        if (!resolution.found) {
-            return { resultKind: 'exec-bin-not-found', execProgram: context.binary, command: args.join(' '), findResult: resolution.findResult };
-        }
-        if (resolution.revision !== context.binaryRevision) {
-            continue;
-        }
-        const childProcess = spawnCommand(resolution.invocation);
-        monitorForAuthPrompt(childProcess);
-        return { resultKind: 'exec-child-process-started', execProgram: context.binary, command: args.join(' '), childProcess };
-    }
-}
-
-export async function invokeBackgroundArgs(context: Context, args: readonly string[], signal?: AbortSignal): Promise<ArgsBackgroundExecResult> {
+export async function invokeBackgroundArgs(context: Context, args: readonly string[], signal?: AbortSignal, onAuthPrompt?: () => void, ownProcessGroup = false): Promise<ArgsBackgroundExecResult> {
     const command = renderArgsForDisplay(args);
     try {
         if (signal?.aborted) {
@@ -439,7 +317,7 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
         }
         let childProcess: ChildProcess;
         while (true) {
-            const resolution = await resolveCommandInvocation(context, args);
+            const resolution = await resolveCommandInvocation(context, args, signal);
             if (!resolution.found) {
                 return { resultKind: 'exec-bin-not-found', execProgram: context.binary, command, findResult: resolution.findResult };
             }
@@ -449,10 +327,10 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
             if (resolution.revision !== context.binaryRevision) {
                 continue;
             }
-            childProcess = spawnCommand(resolution.invocation);
+            childProcess = ownProcessGroup ? spawnCommand(resolution.invocation, true) : spawnCommand(resolution.invocation);
             break;
         }
-        monitorForAuthPrompt(childProcess);
+        monitorForAuthPrompt(childProcess, onAuthPrompt);
         return await new Promise<ArgsBackgroundExecResult>((resolve) => {
             let spawned = false;
             let aborted = false;
@@ -466,17 +344,25 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
             const cancel = () => {
                 aborted = true;
                 if (spawned && childProcess.pid && childProcess.pid > 0) {
-                    childProcess.kill();
+                    if (ownProcessGroup) {
+                        void terminateProcessTree(childProcess).then(() => {
+                            finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: 'Command cancelled.' });
+                        }, (error) => {
+                            finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: String(error) });
+                        });
+                    } else {
+                        childProcess.kill();
+                    }
                 }
             };
             signal?.addEventListener('abort', cancel, { once: true });
             childProcess.once('error', (error: Error) => {
-                if (!aborted) {
+                if (!aborted || (ownProcessGroup && !spawned)) {
                     finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: error.message });
                 }
             });
             childProcess.once('close', () => {
-                if (aborted) {
+                if (aborted && !ownProcessGroup) {
                     finish({ resultKind: 'exec-failed', execProgram: context.binary, command, error: 'Command cancelled.' });
                 }
             });
@@ -492,6 +378,12 @@ export async function invokeBackgroundArgs(context: Context, args: readonly stri
         });
     } catch (error) {
         return { resultKind: 'exec-failed', execProgram: context.binary, command, error: String(error) };
+    }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+        throw new Error('Command cancelled.');
     }
 }
 
@@ -560,15 +452,4 @@ export function logText(context: Context, execResult: ExecResult): string {
 
 export function parseJSON<T>(execResult: ExecResult): Errorable<T> {
     return ExecResult.tryMap<T>(execResult, (text) => JSON.parse(text) as T);
-}
-
-export function parseTable(execResult: ExecResult, columnSeparator: RegExp): Errorable<Dictionary<string>[]> {
-    return ExecResult.tryMap<Dictionary<string>[]>(execResult, (text) => parseLinedText(text, columnSeparator));
-}
-
-export function parseLinedText(text: string, columnSeparator: RegExp): Dictionary<string>[] {
-    const lines = text.split('\n').filter((l) => l.length > 0);
-    const parsedOutput = parseLineOutput(lines, columnSeparator);
-    return parsedOutput;
-
 }

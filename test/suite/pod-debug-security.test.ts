@@ -188,14 +188,14 @@ suite('Pod and debug command security', () => {
         const invoke = sandbox.stub().resolves(success('/app\n'));
         const kubectl = fakeKubectl(invoke);
         const node = new NodejsDebugProvider();
-        node.shell = 'sh';
+        node.containerShell = 'sh';
         await node.setNodeInspectMode(kubectl, 'p&marker', 'ns', 'c');
         assert.deepStrictEqual(invoke.firstCall.args[0], containerExecArgs('p&marker', 'ns', 'c', ['sh', '-c', 'kill -s USR1 1']));
         sandbox.stub(config, 'getNodejsAutoDetectRemoteRoot').returns(true);
         sandbox.stub(config, 'getPythonAutoDetectRemoteRoot').returns(true);
         assert.strictEqual(await node.tryGetRemoteRoot(kubectl, 'p', 'ns', 'c'), '/app');
         const python = new PythonDebugProvider();
-        python.shell = 'sh';
+        python.containerShell = 'sh';
         assert.strictEqual(await python.tryGetRemoteRoot(kubectl, 'p', 'ns', 'c'), '/app');
         assert.deepStrictEqual(invoke.lastCall.args[0], containerExecArgs('p', 'ns', 'c', ['sh', '-c', 'readlink /proc/1/cwd']));
     });
@@ -346,13 +346,69 @@ suite('Pod and debug command security', () => {
     test('detects a background authentication URL before a long partial-line suffix', () => {
         const clock = sandbox.useFakeTimers();
         const warning = sandbox.stub(window, 'showWarningMessage').resolves(undefined);
+        const detected = sandbox.stub();
         const child = fakeChild();
-        shellModule.monitorForAuthPrompt(child as unknown as ChildProcess);
+        shellModule.monitorForAuthPrompt(child as unknown as ChildProcess, detected);
         child.stderr.write('https://microsoft.com/devicelogin ' + 'x'.repeat(8192));
         sinon.assert.calledOnce(warning);
+        sinon.assert.calledOnce(detected);
         child.stderr.write('\n');
         sinon.assert.calledOnce(warning);
+        sinon.assert.calledOnce(detected);
         clock.tick(1000);
+    });
+
+    for (const ending of ['\n', '']) {
+        test(`displays the complete authentication prompt across chunks ${ending ? 'with' : 'without'} a newline`, () => {
+            const clock = sandbox.useFakeTimers();
+            const warning = sandbox.stub(window, 'showWarningMessage').resolves(undefined);
+            const output = kubeChannel.showOutput as sinon.SinonStub;
+            const detected = sandbox.stub();
+            const child = fakeChild();
+            shellModule.monitorForAuthPrompt(child as unknown as ChildProcess, detected);
+            const prefix = 'To sign in, open https://microsoft.com/devicelogin';
+            child.stderr.write(prefix);
+            sinon.assert.calledOnce(detected);
+            child.stderr.write(' and enter the code ABC');
+            child.stderr.write(`123XYZ to authenticate.${ending}`);
+
+            sinon.assert.calledWithExactly(output, `${prefix} and enter the code ABC123XYZ to authenticate.${ending}`, 'Authentication Required');
+            sinon.assert.calledOnce(detected);
+            sinon.assert.calledOnce(warning);
+            clock.tick(1000);
+        });
+    }
+
+    test('reports authentication detection even while another notification is throttled', () => {
+        const clock = sandbox.useFakeTimers();
+        const warning = sandbox.stub(window, 'showWarningMessage').resolves(undefined);
+        const output = kubeChannel.showOutput as sinon.SinonStub;
+        const firstDetected = sandbox.stub();
+        const secondDetected = sandbox.stub();
+        const first = fakeChild();
+        const second = fakeChild();
+        shellModule.monitorForAuthPrompt(first as unknown as ChildProcess, firstDetected);
+        shellModule.monitorForAuthPrompt(second as unknown as ChildProcess, secondDetected);
+
+        first.stderr.write('https://microsoft.com/devicelogin\n');
+        second.stderr.write('https://microsoft.com/devicelogin\n');
+
+        sinon.assert.calledOnce(firstDetected);
+        sinon.assert.calledOnce(secondDetected);
+        sinon.assert.calledOnce(warning);
+        assert.strictEqual(output.callCount, 2);
+        clock.tick(1000);
+    });
+
+    test('does not treat ordinary URLs or non-web browser instructions as authentication', () => {
+        const detected = sandbox.stub();
+        const child = fakeChild();
+        shellModule.monitorForAuthPrompt(child as unknown as ChildProcess, detected);
+        child.stderr.write('Unable to connect to https://api.example.com: connection refused\n');
+        child.stderr.write('Please visit the following URL in your browser: file:///tmp/login\n');
+        child.stderr.write('Please visit the following URL in your browser: javascript:alert(1)\n');
+        sinon.assert.notCalled(detected);
+        sinon.assert.notCalled(kubeChannel.showOutput as sinon.SinonStub);
     });
 
     test('rejects native Windows command scripts without a shell fallback', async () => {
@@ -482,6 +538,8 @@ suite('Pod and debug command security', () => {
     test('preserves authentication-prompt monitoring for background commands', async () => {
         sandbox.stub(config, 'getUseWsl').returns(false);
         const monitor = sandbox.spy(shellModule, 'monitorForAuthPrompt');
+        const detected = sandbox.stub();
+        sandbox.stub(window, 'showWarningMessage').resolves(undefined);
         const child = fakeChild();
         sandbox.stub(processes, 'spawnCommand').callsFake(() => {
             queueMicrotask(() => child.emit('spawn'));
@@ -490,9 +548,12 @@ suite('Pod and debug command security', () => {
         const shell = { isWindows: () => false, execOpts: () => ({}) } as unknown as Shell;
         const kubectl = createOnBinary({} as Host, {} as FS, shell, '/selected/kubectl');
         try {
-            await kubectl.spawnCommandArgs(['port-forward', 'pod/p', '8080:80']);
+            await kubectl.spawnCommandArgs(['port-forward', 'pod/p', '8080:80'], detected);
             sinon.assert.calledOnce(monitor);
             assert.strictEqual(monitor.firstCall.args[0], child);
+            assert.strictEqual(monitor.firstCall.args[1], detected);
+            child.stderr.write('https://microsoft.com/devicelogin\n');
+            sinon.assert.calledOnce(detected);
             child.emit('close', 0, null);
         } finally {
             kubectl.dispose();

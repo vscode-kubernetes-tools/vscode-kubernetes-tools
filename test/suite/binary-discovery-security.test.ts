@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as sinon from 'sinon';
 import * as config from '../../src/components/config/config';
 import { checkForBinary, findBinaryPath, wslBinaryPathExists } from '../../src/binutil';
-import { Context, findBinary, invokeForResult, invokeForResultArgs } from '../../src/binutilplusplus';
+import { Context, findBinary, invokeForResultArgs, invokeBackgroundArgs } from '../../src/binutilplusplus';
 import * as processApi from '../../src/process';
 import type { FS } from '../../src/fs';
 import type { Host } from '../../src/host';
@@ -63,10 +63,6 @@ suite('Binary discovery security', () => {
                 env: { PATH: fixture.bin },
             }, undefined, sinon.match.func);
 
-            const legacyExec = sandbox.stub().resolves({ code: 0, stdout: 'legacy', stderr: '' });
-            const legacyContext = { ...context, shell: { ...shell, exec: legacyExec } as unknown as Shell };
-            await invokeForResult(legacyContext, 'version', undefined);
-            sinon.assert.calledOnceWithExactly(legacyExec, 'kubectl version', undefined);
         } finally {
             fixture.remove();
         }
@@ -136,6 +132,35 @@ suite('Binary discovery security', () => {
             env,
         });
     });
+
+    for (const configured of [undefined, '/usr/bin/kubectl']) {
+        test(`cancels a pending WSL ${configured ? 'existence' : 'PATH'} probe without spawning a forward`, async () => {
+            sandbox.stub(config, 'getUseWsl').returns(true);
+            sandbox.stub(config, 'getToolPath').returns(configured);
+            const controller = new AbortController();
+            let probing!: () => void;
+            const started = new Promise<void>((resolve) => { probing = resolve; });
+            const execute = sandbox.stub(processApi, 'executeCommand').callsFake(async (_invocation, _stdin, _onSpawn, signal) => {
+                assert.strictEqual(signal, controller.signal);
+                probing();
+                return new Promise((_resolve, reject) => signal!.addEventListener('abort', () => reject(new Error('Command cancelled.')), { once: true }));
+            });
+            const spawn = sandbox.stub(processApi, 'spawnCommand');
+            const context: Context = {
+                host: {} as Host, fs: {} as FS,
+                shell: fakeShell(false, { SystemRoot: 'C:\\Windows' }),
+                pathfinder: undefined, status: undefined,
+                binary: { binBaseName: 'kubectl', configKeyName: 'kubectl', displayName: 'Kubectl', offersInstall: true },
+            };
+            const result = invokeBackgroundArgs(context, ['port-forward', 'api', '8080:80'], controller.signal);
+            await started;
+            controller.abort();
+            assert.strictEqual((await result).resultKind, 'exec-failed');
+            assert.strictEqual(context.status, undefined, 'cancelled discovery must not poison the cache');
+            sinon.assert.calledOnce(execute);
+            sinon.assert.notCalled(spawn);
+        });
+    }
 });
 
 function fakeShell(windows: boolean, env: NodeJS.ProcessEnv, cwd = '/workspace'): Shell {

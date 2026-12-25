@@ -1,5 +1,3 @@
-/* eslint-disable camelcase */
-
 import { KubernetesExplorer } from "../../../components/clusterexplorer/explorer";
 import { ClusterExplorerV1_1 } from '../../contract/cluster-explorer/v1_1';
 

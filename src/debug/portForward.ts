@@ -1,4 +1,4 @@
-import type { ChildProcess } from 'child_process';
+import type { ChildProcess } from '../process';
 import type { CancellationToken } from 'vscode';
 import { kubeChannel } from '../kubeChannel';
 

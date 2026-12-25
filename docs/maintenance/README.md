@@ -1,5 +1,8 @@
 ## How to Release
 
+See [External command execution](external-commands.md) for the required process,
+terminal, WSL, and shell-exception security model.
+
 To make a new release and publish it to the Marketplace, follow these steps.
 
 1. Create a branch `publish-x.y.z`.
