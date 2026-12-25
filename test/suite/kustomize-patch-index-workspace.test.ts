@@ -904,6 +904,138 @@ suite("Kustomize patch index, a workspace folder removed mid-read", () => {
 
 });
 
+// A read or a walk that never comes back, as on a network share that has gone away. It may
+// hold up the answer for its own file, and nothing else: not a later scan, and not anyone
+// waiting on the index once the folder it is under has been closed.
+suite("Kustomize patch index, a stalled read or walk", () => {
+
+    const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
+    const originalWorkspaceFolders = index.forTesting.workspaceFolders;
+    let releaseStalled: () => void;
+    let stalled: Promise<void>;
+
+    setup(() => {
+        stalled = new Promise<void>((resolve) => { releaseStalled = resolve; });
+    });
+
+    teardown(async () => {
+        releaseStalled();
+        index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
+        index.forTesting.workspaceFolders = originalWorkspaceFolders;
+        await index.forTesting.rescan();
+    });
+
+    // Extra workspace folders, each holding one kustomization. The walk reports those of the
+    // folders open when it starts; a read under `stalledRoot` hangs until teardown.
+    function extraRoots(stalledRoot?: string) {
+        const parent = path.dirname(fixtureRoot().fsPath);
+        const root = (name: string) => vscode.Uri.file(path.join(parent, name));
+        const state = { open: [] as string[], stalledReads: 0 };
+        index.forTesting.workspaceFolders = () => [
+            ...(originalWorkspaceFolders() ?? []),
+            ...state.open.map((name, i) => ({ uri: root(name), name, index: i + 1 })),
+        ];
+        index.forTesting.findFiles = async (glob: string) => {
+            const extra = state.open.map((name) => vscode.Uri.joinPath(root(name), 'kustomization.yaml'));
+            return [...await originalFindFiles(glob), ...extra];
+        };
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            const name = path.basename(path.dirname(uri.fsPath));
+            if (!name.startsWith('extra-')) {
+                return originalReadFile(uri);
+            }
+            if (name === stalledRoot) {
+                state.stalledReads++;
+                await stalled;
+            }
+            return Buffer.from('patches:\n  - path: patch.yaml\n');
+        };
+        const indexed = (name: string) => index.isKustomizePatch(vscode.Uri.joinPath(root(name), 'patch.yaml'));
+        return { state, indexed };
+    }
+
+    test("...a later scan indexes a new folder while a read elsewhere is stalled", async function () {
+        this.timeout(20000);
+
+        const { state, indexed } = extraRoots('extra-stalled');
+        state.open = ['extra-stalled'];
+        index.forTesting.workspaceFoldersChanged();
+        await until(() => state.stalledReads > 0);
+
+        // Both folders stay open, so the later scan meets the stalled file as well.
+        state.open = ['extra-stalled', 'extra-added'];
+        index.forTesting.workspaceFoldersChanged();
+        await until(() => indexed('extra-added'));
+
+        assert.strictEqual(false, indexed('extra-stalled'));
+    });
+
+    test("...closing the folder a read is stalled under lets everything waiting on it finish", async function () {
+        this.timeout(20000);
+
+        const { state, indexed } = extraRoots('extra-stalled');
+        state.open = ['extra-stalled'];
+        let finished = 0;
+        const count = () => { finished++; };
+        index.forTesting.workspaceFoldersChanged().then(count);
+        await until(() => state.stalledReads > 0);
+
+        state.open = ['extra-added'];
+        index.forTesting.workspaceFoldersChanged().then(count);
+        await until(() => finished === 2);
+
+        assert.strictEqual(true, indexed('extra-added'));
+
+        // The read comes back after all, for a folder that is no longer open.
+        releaseStalled();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.strictEqual(false, indexed('extra-stalled'), 'a stalled read published a closed folder');
+    });
+
+    test("...a later scan is not held up by a stalled walk", async function () {
+        this.timeout(20000);
+
+        const { state, indexed } = extraRoots();
+        const walk = index.forTesting.findFiles;
+        let walks = 0;
+        index.forTesting.findFiles = async (glob: string) => {
+            if (++walks === 1) {
+                await stalled;
+            }
+            return walk(glob);
+        };
+        const first = index.forTesting.rescan();
+
+        state.open = ['extra-added'];
+        index.forTesting.workspaceFoldersChanged();
+        await until(() => indexed('extra-added'));
+
+        // The old walk returning late does not disturb what the newer scan found.
+        releaseStalled();
+        await first;
+        assert.strictEqual(true, indexed('extra-added'));
+    });
+
+    test("...a scan that finds several kustomizations reports one change", async function () {
+        this.timeout(20000);
+
+        const { state, indexed } = extraRoots();
+        let changes = 0;
+        const subscription = index.onDidChange(() => { changes++; });
+        try {
+            state.open = ['extra-one', 'extra-two', 'extra-three'];
+            await index.forTesting.workspaceFoldersChanged();
+            assert.ok(state.open.every(indexed), 'expected every folder to be indexed');
+            assert.strictEqual(1, changes);
+        } finally {
+            subscription.dispose();
+        }
+    });
+
+});
+
 async function until(condition: () => boolean): Promise<void> {
     for (let i = 0; i < 200 && !condition(); i++) {
         await new Promise((resolve) => setTimeout(resolve, 10));
