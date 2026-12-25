@@ -190,9 +190,6 @@
 					"include": "#prototype"
 				},
 				{
-					"include": "#block-scalar-multiline-action"
-				},
-				{
 					"include": "#block-scalar"
 				},
 				{
@@ -260,9 +257,9 @@
 				}
 			]
 		},
-		"block-scalar-multiline-action": {
-			"comment": "A header whose template action continues on the next line. Captures can't span lines, so the action is parsed here and the scalar's content starts after it.",
-			"begin": "(?:(\\|)|(>))([1-9])?([-+])?(?=[ \\t]*\\{\\{(?:.*\\{\\{)?(?!.*\\}\\}))",
+		"block-scalar": {
+			"comment": "The header is parsed with nested rules, not captures, so a template action in it can continue on the next lines.",
+			"begin": "(?:(\\|)|(>))([1-9])?([-+])?",
 			"beginCaptures": {
 				"1": {
 					"name": "punctuation.definition.block.scalar.literal.yaml"
@@ -280,64 +277,38 @@
 			"end": "^",
 			"patterns": [
 				{
-					"begin": "(?<=\\}\\})(?!.*\\{\\{(?!.*\\}\\}))(.*\\n?)",
-					"beginCaptures": {
-						"1": {
-							"patterns": [
-								{
-									"include": "#yaml-comment"
-								},
-								{
-									"match": "\\S(?:(?!\\{\\{).)*",
-									"name": "invalid.illegal.expected-comment-or-newline.yaml"
-								}
-							]
-						}
-					},
-					"end": "^(?=\\S)|(?!\\G)",
+					"begin": "\\n",
+					"end": "^(?=\\S)|^(?!\\G)",
 					"patterns": [
 						{
 							"begin": "^([ ]+)(?! )",
 							"end": "^(?!\\1|\\s*$)",
 							"name": "string.unquoted.block.yaml"
-						}
-					]
-				}
-			]
-		},
-		"block-scalar": {
-			"begin": "(?:(\\|)|(>))([1-9])?([-+])?(.*\\n?)",
-			"beginCaptures": {
-				"1": {
-					"name": "punctuation.definition.block.scalar.literal.yaml"
-				},
-				"2": {
-					"name": "punctuation.definition.block.scalar.folded.yaml"
-				},
-				"3": {
-					"name": "constant.numeric.indentation-indicator.yaml"
-				},
-				"4": {
-					"name": "support.other.chomping-indicator.yaml"
-				},
-				"5": {
-					"patterns": [
-						{
-							"include": "#yaml-comment"
 						},
 						{
-							"match": "\\S(?:(?!\\{\\{).)*",
-							"name": "invalid.illegal.expected-comment-or-newline.yaml"
+							"begin": "(?!^)(?=[\\s\\S])",
+							"end": "^",
+							"patterns": [
+								{
+									"include": "$self"
+								}
+							]
 						}
 					]
-				}
-			},
-			"end": "^(?=\\S)|(?!\\G)",
-			"patterns": [
+				},
 				{
-					"begin": "^([ ]+)(?! )",
-					"end": "^(?!\\1|\\s*$)",
-					"name": "string.unquoted.block.yaml"
+					"begin": "(?<=[ \\t])#",
+					"beginCaptures": {
+						"0": {
+							"name": "punctuation.definition.comment.yaml"
+						}
+					},
+					"end": "(?=\\n)",
+					"name": "comment.line.number-sign.yaml"
+				},
+				{
+					"match": "\\S(?:(?!\\{\\{).)*",
+					"name": "invalid.illegal.expected-comment-or-newline.yaml"
 				}
 			]
 		},
