@@ -74,22 +74,72 @@
 		},
 		"gotpl-expressions": {
 			"patterns": [
+				{"include": "#parens"},
 				{"include": "#keywords"},
 				{"include": "#variables"},
+				{"include": "#chars"},
 				{"include": "#strings"},
+				{"include": "#raw-strings"},
 				{"include": "#operators"},
 				{"include": "#values"},
 				{"include": "#support"},
+				{"include": "#builtins"},
 				{"include": "#types"}
 			]
 		},
 
-		"keywords": {
-			"patterns": [{
-				"name": "keyword.control.helm",
-				"match": "\\b(if|else|range|define|template|include|end|block|with)\\b"
-			}
+		"parens": {
+			"begin": "\\(",
+			"beginCaptures": {"0": {"name": "punctuation.section.parens.begin.helm"}},
+			"end": "\\)|(?=-?}})",
+			"endCaptures": {"0": {"name": "punctuation.section.parens.end.helm"}},
+			"patterns": [{"include": "#gotpl-expressions"}]
+		},
+		"builtins": {
+			"patterns": [
+				{
+					"name": "support.function.builtin.helm",
+					"match": "\\b(len|index|slice|print|printf|println|html|js|urlquery|call)\\b"
+				},
+				{
+					"name": "support.function.helm",
+					"match": "\\b(tpl|required|lookup|toYaml|mustToYaml|toYamlPretty|fromYaml|fromYamlArray|mustToJson|toPrettyRawJson|mustToPrettyRawJson|fromJson|fromJsonArray|toToml|mustToToml|fromToml|mustToDuration|duration(?:Seconds|Milliseconds|Microseconds|Nanoseconds|Minutes|Hours|Days|Weeks|RoundTo|TruncateTo))\\b"
+				}
 			]
+		},
+		"keywords": {
+			"patterns": [
+				{
+					"begin": "\\b(define|template|block|include)\\b",
+					"beginCaptures": {"1": {"name": "keyword.control.helm.template"}},
+					"end": "(?<=[\"`])|(?=[^\\s\"`])",
+					"patterns": [
+						{
+							"match": "\"(?:[^\"\\\\]|\\\\.)*\"",
+							"name": "entity.name.function.template.helm",
+							"captures": {"0": {"patterns": [{"include": "#strings"}]}}
+						},
+						{
+							"begin": "`",
+							"end": "`",
+							"name": "entity.name.function.template.helm string.quoted.raw.helm"
+						}
+					]
+				},
+				{
+					"name": "keyword.control.helm",
+					"match": "\\b(if|else|range|end|with|break|continue)\\b"
+				}
+			]
+		},
+		"chars": {
+			"name": "string.quoted.rune.helm",
+			"match": "'(?:[^'\\\\\\n]|\\\\(?:[abfnrtv\\\\'\"]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3}))'"
+		},
+		"raw-strings": {
+			"name": "string.quoted.raw.helm",
+			"begin": "`",
+			"end": "`"
 		},
 		"strings": {
 			"name": "string.quoted.double.helm",
@@ -115,7 +165,7 @@
 		"variables": {
 			"patterns": [
 				{
-					"match": "((\\$)[\\w_]+)",
+					"match": "((\\$)[\\w_]*)",
 					"captures": {
 						"1": {"name": "variable.other.userVariable"},
 						"2": {"name": "punctuation.definition.variable.userVariable"}
@@ -139,8 +189,20 @@
 					"name": "keyword.operator.assignment"
 				},
 				{
+					"match": "=",
+					"name": "keyword.operator.assignment"
+				},
+				{
 					"match": "\\|",
 					"name": "keyword.operator.pipe"
+				},
+				{
+					"match": "\\b(and|or|not)\\b",
+					"name": "keyword.operator.logical.helm"
+				},
+				{
+					"match": "\\b(eq|ne|lt|le|gt|ge)\\b",
+					"name": "keyword.operator.comparison.helm"
 				},
 				{
 					"match": "\\,",
@@ -153,6 +215,10 @@
 				{
 					"name": "constant.numeric",
 					"match": "\\b\\-?(\\d+(\\.\\d+)?)\\b"
+				},
+				{
+					"name": "constant.language.helm",
+					"match": "\\b(true|false|nil)\\b"
 				}
 			]
 		},
@@ -225,7 +291,7 @@
 							"include": "#flow-scalar-plain-out-implicit-type"
 						},
 						{
-							"begin": "(?x)\n                                  [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                                | [?:-] \\S\n                            ",
+							"begin": "(?x)\n                                  [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                                | [?:-] (?=\\S)\n                            ",
 							"beginCaptures": {
 								"0": {
 									"name": "entity.name.tag.yaml"
@@ -247,7 +313,8 @@
 			]
 		},
 		"block-scalar": {
-			"begin": "(?:(\\|)|(>))([1-9])?([-+])?(.*\\n?)",
+			"comment": "The header is parsed with nested rules, not captures, so a template action in it can continue on the next lines.",
+			"begin": "(?:(\\|)|(>))([1-9])?([-+])?",
 			"beginCaptures": {
 				"1": {
 					"name": "punctuation.definition.block.scalar.literal.yaml"
@@ -260,25 +327,43 @@
 				},
 				"4": {
 					"name": "support.other.chomping-indicator.yaml"
-				},
-				"5": {
-					"patterns": [
-						{
-							"include": "#comment"
-						},
-						{
-							"match": ".+",
-							"name": "invalid.illegal.expected-comment-or-newline.yaml"
-						}
-					]
 				}
 			},
-			"end": "^(?=\\S)|(?!\\G)",
+			"end": "^",
 			"patterns": [
 				{
-					"begin": "^([ ]+)(?! )",
-					"end": "^(?!\\1|\\s*$)",
-					"name": "string.unquoted.block.yaml"
+					"begin": "\\n",
+					"end": "^(?=\\S)|^(?!\\G)",
+					"patterns": [
+						{
+							"begin": "^([ ]+)(?! )",
+							"end": "^(?!\\1|\\s*$)",
+							"name": "string.unquoted.block.yaml"
+						},
+						{
+							"begin": "(?!^)(?=[\\s\\S])",
+							"end": "^",
+							"patterns": [
+								{
+									"include": "$self"
+								}
+							]
+						}
+					]
+				},
+				{
+					"begin": "(?<=[ \\t])#",
+					"beginCaptures": {
+						"0": {
+							"name": "punctuation.definition.comment.yaml"
+						}
+					},
+					"end": "(?=\\n)",
+					"name": "comment.line.number-sign.yaml"
+				},
+				{
+					"match": "\\S(?:(?!\\{\\{).)*",
+					"name": "invalid.illegal.expected-comment-or-newline.yaml"
 				}
 			]
 		},
@@ -619,7 +704,7 @@
 					"include": "#flow-scalar-plain-out-implicit-type"
 				},
 				{
-					"begin": "(?x)\n                          [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                        | [?:-] \\S\n                    ",
+					"begin": "(?x)\n                          [^\\s[-?:,\\[\\]{}#&*!|>'\"%@`]]\n                        | [?:-] (?=\\S)\n                    ",
 					"end": "(?x)\n                        (?=\n                              \\s* $\n                            | \\s+ \\#\n                            | \\s* : (\\s|$)\n                        )\n                    ",
 					"name": "string.unquoted.plain.out.yaml"
 				}
@@ -762,7 +847,7 @@
 		"prototype": {
 			"patterns": [
 				{
-					"include": "#comment"
+					"include": "#yaml-comment"
 				},
 				{
 					"include": "#property"
