@@ -13,13 +13,14 @@ export function parseLineOutput(lineOutput: string[], columnSeparator: RegExp): 
         return [];
     }
     const posHeaders = findPositionHeaders(headers, columnSeparator);
-    const parsedHeaders = headers.toLowerCase().replace(columnSeparator, '|').split('|');
+    const parsedHeaders = headers.toLowerCase().split(columnSeparator).map((header) => header.trim());
     return lineOutput.map((line) => {
         const lineInfoObject = Dictionary.of<string>();
-        const bits = extractBits(line, posHeaders);
+        const columns = line.split(columnSeparator);
+        const bits = columns.length === parsedHeaders.length ? columns : extractBits(line, posHeaders);
         bits.forEach((columnValue, index) => {
-            const key = parsedHeaders[index].trim();
-            if (!Object.prototype.hasOwnProperty.call(lineInfoObject, key)) {
+            const key = parsedHeaders[index];
+            if (key !== undefined && !Object.prototype.hasOwnProperty.call(lineInfoObject, key)) {
                 lineInfoObject[key] = columnValue.trim();
             }
         });
