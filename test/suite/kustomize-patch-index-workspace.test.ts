@@ -591,11 +591,13 @@ suite("Kustomize patch index, a folder delete or rename before its rescan finish
 suite("Kustomize patch index, paths whose case matters", () => {
 
     const originalReadFile = index.forTesting.readFile;
+    const originalFindFiles = index.forTesting.findFiles;
     const originalCaseInsensitive = index.forTesting.pathsAreCaseInsensitive;
     const originalWorkspaceFolders = index.forTesting.workspaceFolders;
 
     teardown(async () => {
         index.forTesting.readFile = originalReadFile;
+        index.forTesting.findFiles = originalFindFiles;
         index.forTesting.pathsAreCaseInsensitive = originalCaseInsensitive;
         // Keys taken while keys were lower-cased would sit beside the real-case ones if the
         // fixture root is itself all lower-case, since they are then still under it. With no
@@ -644,6 +646,53 @@ suite("Kustomize patch index, paths whose case matters", () => {
             'the scan reread the key through a lower-cased path and discarded a valid kustomization');
     });
 
+    // Both spellings share a key, so the older walk's result looks like the same file.
+    test("...a walk that returns late does not undo a case-only rename", async function () {
+        this.timeout(20000);
+
+        index.forTesting.pathsAreCaseInsensitive = () => true;
+
+        const before = fixtureUri('caserename', 'Kustomization');
+        const after = fixtureUri('CaseRename', 'Kustomization');
+        let at = before;
+        const readThrough = index.forTesting.readFile;
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (uri.fsPath.toLowerCase() !== before.fsPath.toLowerCase()) {
+                return readThrough(uri);
+            }
+            if (uri.fsPath !== at.fsPath) {
+                throw vscode.FileSystemError.FileNotFound(uri);
+            }
+            return Buffer.from('patches:\n  - path: patch.yaml\n');
+        };
+
+        let walks = 0;
+        let releaseFirst: () => void;
+        const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            const walk = ++walks;
+            const seen = at;  // where the file is as this walk passes
+            const all = await originalFindFiles(glob);
+            if (walk === 1) {
+                await firstHeld;
+            }
+            return [...all, seen];
+        };
+
+        const older = index.forTesting.rescan();
+        try {
+            at = after;
+            await index.forTesting.filesRenamed([{ oldUri: fixtureUri('caserename') }]);
+            assert.strictEqual(true, index.isKustomizePatch(fixtureUri('CaseRename', 'patch.yaml')),
+                'expected the renamed kustomization to be indexed');
+        } finally {
+            releaseFirst!();
+            await older;
+        }
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('CaseRename', 'patch.yaml')),
+            'an older walk replaced the current spelling with the one from before the rename');
+    });
+
 });
 
 // An event that lands while a scan is walking. The walk may already be past the place the
@@ -674,16 +723,6 @@ suite("Kustomize patch index, an event during a walk", () => {
             return Buffer.from('patches:\n  - path: patch.yaml\n');
         };
         return file;
-    }
-
-    function initialiseAgain() {
-        const context = { subscriptions: [] as vscode.Disposable[] };
-        const done = index.initialise(context as unknown as vscode.ExtensionContext);
-        // The emitter is the module's own and outlives this call, so it is left alone.
-        const dispose = () => context.subscriptions
-            .filter((d) => !(d instanceof vscode.EventEmitter))
-            .forEach((d) => d.dispose());
-        return { done, dispose };
     }
 
     test("...initialise waits for a scan queued while its own was walking", async function () {
@@ -777,6 +816,32 @@ suite("Kustomize patch index, an event during a walk", () => {
             'a rename during a walk left the final location unindexed');
         assert.strictEqual(false, index.isKustomizePatch(fixtureUri('moving-b', 'patch.yaml')),
             'the intermediate location stayed indexed');
+    });
+
+    test("...a rename of an indexed folder during a walk asks for one more walk, not two", async function () {
+        this.timeout(20000);
+
+        const file = movableKustomization('moving-a');
+        await index.forTesting.reindexOne(file.at);
+
+        let walks = 0;
+        let release: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            walks++;
+            await held;
+            return originalFindFiles(glob);
+        };
+
+        const running = index.forTesting.rescan();
+        const renaming = index.forTesting.filesRenamed([{ oldUri: fixtureUri('moving-a') }]);
+        try {
+            assert.strictEqual(2, walks);
+        } finally {
+            release!();
+            await running;
+            await renaming;
+        }
     });
 
 });
@@ -953,7 +1018,8 @@ suite("Kustomize patch index, a stalled read or walk", () => {
             return Buffer.from('patches:\n  - path: patch.yaml\n');
         };
         const indexed = (name: string) => index.isKustomizePatch(vscode.Uri.joinPath(root(name), 'patch.yaml'));
-        return { state, indexed };
+        const kustomization = (name: string) => vscode.Uri.joinPath(root(name), 'kustomization.yaml');
+        return { state, indexed, kustomization };
     }
 
     test("...a later scan indexes a new folder while a read elsewhere is stalled", async function () {
@@ -1018,6 +1084,81 @@ suite("Kustomize patch index, a stalled read or walk", () => {
         assert.strictEqual(true, indexed('extra-added'));
     });
 
+    // A watcher's read taking over from the initial scan's lets that scan finish, but the
+    // index still has no answer for the file, so whoever awaits it has to go on waiting.
+    async function initialiseWithReadTakenOver() {
+        const roots = extraRoots('extra-stalled');
+        roots.state.open = ['extra-stalled'];
+        const initialising = initialiseAgain();
+        const progress = { done: false };
+        initialising.done.then(() => { progress.done = true; });
+        await until(() => roots.state.stalledReads === 1);
+        const reading = index.forTesting.reindexOne(roots.kustomization('extra-stalled'));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { ...roots, initialising, progress, reading };
+    }
+
+    test("...initialise waits for a watcher read that took over from its scan's", async function () {
+        this.timeout(20000);
+
+        const { indexed, initialising, progress, reading } = await initialiseWithReadTakenOver();
+        try {
+            assert.strictEqual(false, progress.done, 'initialise finished with a read still outstanding');
+            releaseStalled();
+            await initialising.done;
+            assert.strictEqual(true, indexed('extra-stalled'), 'initialise finished before the patch was indexed');
+        } finally {
+            releaseStalled();
+            await reading;
+            initialising.dispose();
+        }
+    });
+
+    test("...initialise stops waiting for that read when its folder is closed", async function () {
+        this.timeout(20000);
+
+        const { state, indexed, initialising, progress, reading } = await initialiseWithReadTakenOver();
+        try {
+            assert.strictEqual(false, progress.done, 'initialise finished with a read still outstanding');
+            state.open = [];
+            index.forTesting.workspaceFoldersChanged();
+            await until(() => progress.done);
+            assert.strictEqual(false, indexed('extra-stalled'));
+        } finally {
+            releaseStalled();
+            await reading;
+            initialising.dispose();
+        }
+    });
+
+    // A superseded read cannot be cancelled, so it goes on occupying the provider.
+    test("...repeated scans do not pile up reads of a stalled file", async function () {
+        this.timeout(20000);
+
+        const { state, indexed } = extraRoots('extra-stalled');
+        state.open = ['extra-stalled'];
+        const walk = index.forTesting.findFiles;
+        let walked = 0;
+        index.forTesting.findFiles = async (glob: string) => {
+            const found = await walk(glob);
+            walked++;
+            return found;
+        };
+        const scans: Promise<void>[] = [];
+        for (let i = 1; i <= 6; i++) {
+            scans.push(index.forTesting.rescan());
+            await until(() => walked === i);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.strictEqual(2, state.stalledReads, 'expected at most two reads of the stalled file');
+
+        // The last claim still gets a read of its own, begun after it was made.
+        releaseStalled();
+        await Promise.all(scans);
+        assert.strictEqual(3, state.stalledReads);
+        assert.strictEqual(true, indexed('extra-stalled'));
+    });
+
     test("...a scan that finds several kustomizations reports one change", async function () {
         this.timeout(20000);
 
@@ -1035,6 +1176,16 @@ suite("Kustomize patch index, a stalled read or walk", () => {
     });
 
 });
+
+function initialiseAgain() {
+    const context = { subscriptions: [] as vscode.Disposable[] };
+    const done = index.initialise(context as unknown as vscode.ExtensionContext);
+    // The emitter is the module's own and outlives this call, so it is left alone.
+    const dispose = () => context.subscriptions
+        .filter((d) => !(d instanceof vscode.EventEmitter))
+        .forEach((d) => d.dispose());
+    return { done, dispose };
+}
 
 async function until(condition: () => boolean): Promise<void> {
     for (let i = 0; i < 200 && !condition(); i++) {

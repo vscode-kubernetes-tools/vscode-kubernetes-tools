@@ -37,6 +37,11 @@ const MAX_KUSTOMIZATION_BYTES = 1024 * 1024;
 const MAX_PATCH_ENTRIES = 2048;
 const MAX_PATH_LENGTH = 4096;
 
+// How many reads of one file may be outstanding at once. A read cannot be cancelled, so one
+// that nobody wants any more still occupies the filesystem provider until it lands, and on a
+// share that has gone away that may be never. Two lets a newer read overtake a stuck one.
+const MAX_READS_PER_KEY = 2;
+
 // Patch paths keyed by the kustomization that declared them, so that editing one
 // kustomization only re-indexes that file.
 //
@@ -45,8 +50,17 @@ const MAX_PATH_LENGTH = 4096;
 // case sensitivity, or a case-sensitive share -- and the lower-cased path then names
 // nothing. So each entry keeps the URI it was read through, and anything that has to read
 // the file again uses that.
-interface IndexEntry {
+//
+// Where such a directory holds a case-only rename, both spellings share a key. `seenAt` says
+// which is current: it orders the sightings of a file, a walk's counting from when the walk
+// began, since that is all its results can vouch for.
+interface Sighting {
     readonly uri: vscode.Uri;
+    readonly seenAt: number;
+}
+let sightings = 0;
+
+interface IndexEntry extends Sighting {
     readonly paths: readonly string[];
 }
 const patchesByKustomization = new Map<string, IndexEntry>();
@@ -63,14 +77,19 @@ const patchesByKustomization = new Map<string, IndexEntry>();
 // So a key's answer always belongs to the newest claim on it, and a claim that needs an
 // answer comes with a read of its own. No read depends on a scan surviving to commit it,
 // which is what lets scans overlap: one stuck on a file holds up that file and no other.
-interface PendingRead {
-    readonly uri: vscode.Uri;
+interface PendingRead extends Sighting {
     readonly supersede: () => void;
 }
 const pendingReads = new Map<string, PendingRead>();
 
-// Scans that have not finished, and how many of those are still walking the workspace.
-const activeScans = new Set<Promise<void>>();
+// The reads actually outstanding for each key, including superseded ones that have yet to
+// land. See MAX_READS_PER_KEY.
+const outstandingReads = new Map<string, Set<Promise<unknown>>>();
+
+// Scans and watcher reads that have not finished, and how many scans are still walking the
+// workspace. A superseded read counts as finished, and whatever superseded it is either in
+// here itself or has settled the key, so once this is empty nothing is left to be answered.
+const activeWork = new Set<Promise<void>>();
 let walksInProgress = 0;
 
 let allPatchPaths = new Set<string>();
@@ -153,10 +172,11 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
     await rescan();
 
     // An event during that scan starts another, for something the first walk may have passed
-    // already, so the index is not populated until that one is done too. Its failure is not
-    // ours to report: the first scan succeeded, and that is what we were asked for.
-    while (activeScans.size > 0) {
-        await Promise.allSettled(activeScans);
+    // already, or a read that takes over from one of the scan's. The index is not populated
+    // until those are done too. Their failure is not ours to report: the first scan
+    // succeeded, and that is what we were asked for.
+    while (activeWork.size > 0) {
+        await Promise.allSettled(activeWork);
     }
 }
 
@@ -164,7 +184,7 @@ export async function initialise(context: vscode.ExtensionContext): Promise<void
 // drive the same gate production does. Each returns the rescan it asked for, if any.
 
 function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
-    return dropKeysUnder(files);
+    return dropKeysUnder(files, false);
 }
 
 // Only the old side is worth testing: a rename cannot bring in a kustomization from
@@ -175,18 +195,17 @@ function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
 // -- an earlier rename took its old key out, say -- and the walk may report it at the path
 // this rename moves it from. So a rename during a walk always asks for another.
 function filesRenamed(files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> {
-    const walking = walksInProgress > 0;
-    const dropped = dropKeysUnder(files.map((file) => file.oldUri));
-    return walking ? rescan() : dropped;
+    return dropKeysUnder(files.map((file) => file.oldUri), walksInProgress > 0);
 }
 
 // Nothing is at the old paths any more, so every key under them goes now, before the
 // reconciling scan: the callbacks above do not wait for that scan, and it may stall in its
 // walk, or fail. The scan still runs, for whatever a rename moved to its new path -- the
-// watcher reports the folder, not the files in it, so that is how they are found.
-function dropKeysUnder(targets: readonly vscode.Uri[]): Promise<void> {
+// watcher reports the folder, not the files in it, so that is how they are found. With no
+// key to drop there is nothing to reconcile, unless `alwaysRescan` says otherwise.
+function dropKeysUnder(targets: readonly vscode.Uri[], alwaysRescan: boolean): Promise<void> {
     const covered = [...keysInPlay()].filter((key) => targets.some((target) => covers(target, key)));
-    if (covered.length === 0) {
+    if (covered.length === 0 && !alwaysRescan) {
         return Promise.resolve();
     }
     covered.forEach(drop);
@@ -211,8 +230,12 @@ function drop(key: string): void {
 }
 
 function rescan(): Promise<void> {
-    const running: Promise<void> = scan().finally(() => { activeScans.delete(running); });
-    activeScans.add(running);
+    return track(scan());
+}
+
+function track(work: Promise<void>): Promise<void> {
+    const running: Promise<void> = work.finally(() => { activeWork.delete(running); });
+    activeWork.add(running);
     return running;
 }
 
@@ -221,6 +244,7 @@ function rescan(): Promise<void> {
 // walk returns late only asks again about files that may have moved on since.
 async function scan(): Promise<void> {
     let kustomizations: vscode.Uri[];
+    const walkedAt = ++sightings;
     walksInProgress++;
     try {
         kustomizations = await forTesting.findFiles(KUSTOMIZATION_GLOB);
@@ -235,20 +259,20 @@ async function scan(): Promise<void> {
     // either -- whether the file is there now is a question to ask again, not one its
     // results answer. So they join the scan's scope and are read like any other key.
     // Reading is the whole answer: paths mean it is there, nothing means it is not.
-    const scope = new Map<string, vscode.Uri>();
+    const scope = new Map<string, Sighting>();
     for (const uri of kustomizations) {
-        scope.set(normalisePath(uri.fsPath), uri);
+        scope.set(normalisePath(uri.fsPath), { uri, seenAt: walkedAt });
     }
     // Each through the URI it was last read through, never one rebuilt from the key: see
-    // the note on IndexEntry. A pending read is the newer of the two, so it goes first.
-    for (const [key, pending] of pendingReads) {
-        if (!scope.has(key)) {
-            scope.set(key, pending.uri);
-        }
-    }
-    for (const [key, entry] of patchesByKustomization) {
-        if (!scope.has(key)) {
-            scope.set(key, entry.uri);
+    // the note on IndexEntry. That also goes for a key the walk did return, if the file has
+    // been seen since the walk began. A pending read is the newer of the two, so it goes
+    // first.
+    for (const known of [pendingReads, patchesByKustomization]) {
+        for (const [key, { uri, seenAt }] of known) {
+            const found = scope.get(key);
+            if (!found || found.seenAt < seenAt) {
+                scope.set(key, { uri, seenAt });
+            }
         }
     }
 
@@ -256,21 +280,20 @@ async function scan(): Promise<void> {
     // between the two, and a watcher's read that starts after this supersedes ours. Each
     // key is committed as its read lands, so that a stalled one keeps back only itself; an
     // entry already indexed stays as it was until then.
-    await Promise.all(Array.from(scope.values(), async (uri) => {
-        await indexKustomization(uri);
+    await Promise.all(Array.from(scope.values(), async (sighting) => {
+        await indexKustomization(sighting);
         republishSoon();
     }));
     republish();
 }
 
-async function reindexOne(uri: vscode.Uri): Promise<void> {
-    await indexKustomization(uri);
-    republish();
+function reindexOne(uri: vscode.Uri): Promise<void> {
+    return track(indexKustomization({ uri, seenAt: ++sightings }).then(republish));
 }
 
 // Reads one kustomization and records what it says, unless something newer has claimed the
 // key by the time the read lands. Returns as soon as either has happened.
-async function indexKustomization(uri: vscode.Uri): Promise<void> {
+async function indexKustomization({ uri, seenAt }: Sighting): Promise<void> {
     const key = normalisePath(uri.fsPath);
     pendingReads.get(key)?.supersede();
 
@@ -278,6 +301,7 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
     await new Promise<void>((resolve) => {
         pendingReads.set(key, {
             uri,
+            seenAt,
             supersede: () => {
                 superseded = true;
                 pendingReads.delete(key);
@@ -289,7 +313,9 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
         // being readable says nothing about whether we should still trust it: the folder is
         // no longer watched, and what it names would sit in the global suppression set for
         // the rest of the session. So it is not read, and is recorded as absent.
-        const reading = isUnderARoot(key, currentRoots()) ? readPatchPaths(uri) : Promise.resolve(undefined);
+        const reading = isUnderARoot(key, currentRoots())
+            ? readWithinLimit(key, uri, () => superseded)
+            : Promise.resolve(undefined);
         reading.then((result) => {
             if (!superseded) {
                 pendingReads.delete(key);
@@ -297,7 +323,7 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
                 // This and the write are in one turn, so nothing can come between them.
                 const paths = isUnderARoot(key, currentRoots()) ? result : undefined;
                 if (paths) {
-                    patchesByKustomization.set(key, { uri, paths });
+                    patchesByKustomization.set(key, { uri, seenAt, paths });
                 } else {
                     patchesByKustomization.delete(key);
                 }
@@ -305,6 +331,33 @@ async function indexKustomization(uri: vscode.Uri): Promise<void> {
             resolve();
         });
     });
+}
+
+// Reads one kustomization, at once if MAX_READS_PER_KEY allows and otherwise as soon as an
+// earlier read of it lands. The wait is for a read of our own rather than for that one's
+// answer, which may be from before whatever prompted this. Claims superseded while they
+// wait never read, so however many come and go, only the last one does.
+async function readWithinLimit(key: string, uri: vscode.Uri, superseded: () => boolean): Promise<readonly string[] | undefined> {
+    let reads = outstandingReads.get(key);
+    while (reads && reads.size >= MAX_READS_PER_KEY) {
+        await Promise.race(reads);
+        if (superseded()) {
+            return undefined;
+        }
+        reads = outstandingReads.get(key);
+    }
+
+    const current = reads ?? new Set<Promise<unknown>>();
+    outstandingReads.set(key, current);
+    const read: Promise<readonly string[] | undefined> = readPatchPaths(uri).then((paths) => {
+        current.delete(read);
+        if (current.size === 0) {
+            outstandingReads.delete(key);
+        }
+        return paths;
+    });
+    current.add(read);
+    return read;
 }
 
 // The open workspace folders, as normalised keys. Only file-scheme folders: the index
