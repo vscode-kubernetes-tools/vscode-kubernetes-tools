@@ -1,5 +1,7 @@
 import * as assert from 'assert';
 import * as path from 'path';
+import * as v8 from 'v8';
+import * as vm from 'vm';
 import * as vscode from 'vscode';
 
 import * as index from '../../src/yaml-support/kustomize-patch-index';
@@ -693,6 +695,55 @@ suite("Kustomize patch index, paths whose case matters", () => {
             'an older walk replaced the current spelling with the one from before the rename');
     });
 
+    // Walks that overlap need not pass the file in the order they started, so the later of
+    // two can be the one that saw it before the rename.
+    test("...nor does a later walk that passed the file before the rename", async function () {
+        this.timeout(20000);
+
+        index.forTesting.pathsAreCaseInsensitive = () => true;
+
+        const before = fixtureUri('caserename', 'Kustomization');
+        const after = fixtureUri('CaseRename', 'Kustomization');
+        let at = before;
+        const readThrough = index.forTesting.readFile;
+        index.forTesting.readFile = async (uri: vscode.Uri) => {
+            if (uri.fsPath.toLowerCase() !== before.fsPath.toLowerCase()) {
+                return readThrough(uri);
+            }
+            if (uri.fsPath !== at.fsPath) {
+                throw vscode.FileSystemError.FileNotFound(uri);
+            }
+            return Buffer.from('patches:\n  - path: patch.yaml\n');
+        };
+
+        const releases: Array<() => void> = [];
+        const reports = [after, before, after];  // what each walk saw, in the order they start
+        index.forTesting.findFiles = async (glob: string) => {
+            const seen = reports[releases.length];
+            await new Promise<void>((resolve) => { releases.push(resolve); });
+            return [...await originalFindFiles(glob), seen];
+        };
+
+        const first = index.forTesting.rescan();
+        const second = index.forTesting.rescan();
+        at = after;
+        // Its own walk stays held: it would put things right, but it may never return.
+        const reconciling = index.forTesting.filesRenamed([{ oldUri: fixtureUri('caserename') }]);
+        try {
+            releases[0]();
+            await first;
+            assert.strictEqual(true, index.isKustomizePatch(fixtureUri('CaseRename', 'patch.yaml')),
+                'expected the renamed kustomization to be indexed');
+            releases[1]();
+            await second;
+            assert.strictEqual(true, index.isKustomizePatch(fixtureUri('CaseRename', 'patch.yaml')),
+                'a walk from before the rename replaced the current spelling');
+        } finally {
+            releases.forEach((release) => release());
+            await Promise.all([first, second, reconciling]);
+        }
+    });
+
 });
 
 // An event that lands while a scan is walking. The walk may already be past the place the
@@ -816,6 +867,39 @@ suite("Kustomize patch index, an event during a walk", () => {
             'a rename during a walk left the final location unindexed');
         assert.strictEqual(false, index.isKustomizePatch(fixtureUri('moving-b', 'patch.yaml')),
             'the intermediate location stayed indexed');
+    });
+
+    // The event handlers do not wait for the scans they start.
+    test("...a scan nobody waits for does not reject unhandled when it fails", async function () {
+        this.timeout(20000);
+
+        const failure = new Error('the event walk failed');
+        const unhandled: unknown[] = [];
+        const listener = (reason: unknown) => { unhandled.push(reason); };
+        let walks = 0;
+        let release: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            if (++walks === 2) {
+                throw failure;
+            }
+            await held;
+            return originalFindFiles(glob);
+        };
+
+        process.on('unhandledRejection', listener);
+        const { done, dispose } = initialiseAgain();
+        try {
+            index.forTesting.workspaceFoldersChanged();
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            assert.strictEqual(2, walks);
+            assert.strictEqual(false, unhandled.includes(failure), 'the failed scan rejected unhandled');
+        } finally {
+            release!();
+            await done;
+            dispose();
+            process.removeListener('unhandledRejection', listener);
+        }
     });
 
     test("...a rename of an indexed folder during a walk asks for one more walk, not two", async function () {
@@ -1157,6 +1241,37 @@ suite("Kustomize patch index, a stalled read or walk", () => {
         await Promise.all(scans);
         assert.strictEqual(3, state.stalledReads);
         assert.strictEqual(true, indexed('extra-stalled'));
+    });
+
+    // Nor do the claims waiting for one of those reads to land: a superseded one is garbage.
+    test("...superseded claims on a stalled file are not kept", async function () {
+        this.timeout(20000);
+
+        const { state, kustomization } = extraRoots('extra-stalled');
+        state.open = ['extra-stalled'];
+        v8.setFlagsFromString('--expose-gc');
+        const gc: () => void = vm.runInNewContext('gc');
+
+        // Each claim's URI lives as long as the claim does.
+        const claims: { deref(): object | undefined }[] = [];
+        const claim = () => {
+            const uri = kustomization('extra-stalled');
+            claims.push(new (globalThis as any).WeakRef(uri));
+            index.forTesting.reindexOne(uri);
+        };
+        for (let i = 0; i < 100; i++) {
+            claim();
+        }
+        assert.strictEqual(2, state.stalledReads);
+
+        // Two are reading and one is waiting. The engine may hold on to another or so, but
+        // what is kept must not grow with the number of claims.
+        const kept = () => claims.filter((c) => c.deref()).length;
+        for (let i = 0; i < 50 && kept() > 10; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            gc();
+        }
+        assert.ok(kept() <= 10, `${kept()} of ${claims.length} claims are still held`);
     });
 
     test("...a scan that finds several kustomizations reports one change", async function () {
