@@ -336,9 +336,16 @@
 					"end": "^(?=\\S)|^(?!\\G)",
 					"patterns": [
 						{
-							"begin": "^([ ]+)(?! )",
-							"end": "^(?!\\1|\\s*$)",
-							"name": "string.unquoted.block.yaml"
+							"comment": "Text right after a column-0 action is dedented YAML. Indented text stays in the nested rule, so an action in it can't end the scalar.",
+							"begin": "^(?=([ ]+)(?! ))",
+							"end": "^(?!\\1|\\s*$)|(?<=}})(?=\\S)",
+							"name": "string.unquoted.block.yaml",
+							"patterns": [
+								{
+									"begin": "(?=[ \\t])",
+									"end": "\\n"
+								}
+							]
 						},
 						{
 							"begin": "(?!^)(?=[\\s\\S])",

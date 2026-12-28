@@ -187,6 +187,31 @@ next: value`;
         assert.ok(scopesAt(text)[3][2].includes('entity.name.tag.yaml'));
     });
 
+    test("YAML right after a column-0 action ends a block scalar", () => {
+        for (const action of ['{{/* next resource */}}', '{{ if .Values.a }}{{ .Values.b }}', '{{/* next\n  resource */}}']) {
+            const text = `data:\n  script: |\n    echo hi\n${action}kind: ConfigMap\nmetadata:\n  name: example`;
+            const lines = text.split('\n');
+            const n = lines.findIndex((line) => line.includes('kind'));
+            const scopes = scopesAt(text);
+            assert.ok(scopes[n][lines[n].indexOf('}}')].includes(ACTION), `'${action}' is an action`);
+            assert.ok(scopes[n][lines[n].indexOf('kind')].includes('entity.name.tag.yaml'), `the key after '${action}' is a key`);
+            assert.ok(!scopes[n][lines[n].length - 1].includes('string.unquoted.block.yaml'), `the block scalar ends after '${action}'`);
+            assert.ok(scopes[n + 1][0].includes('entity.name.tag.yaml'), 'the next key keeps its scope');
+        }
+    });
+
+    test("other text after an action stays in the block scalar", () => {
+        for (const line of ['    {{ .Values.a }}key: value', '    echo {{ .Values.a }}-b', '{{ if .Values.a }}    echo {{ .Values.b }}-c', '    echo {{ .Values.a\n  | quote }}-b']) {
+            const text = `script: |\n    echo hi\n${line}\n    echo bye\nnext: value`;
+            const lines = text.split('\n');
+            const scopes = scopesAt(text);
+            const last = lines.length - 3;
+            assert.ok(scopes[last][lines[last].length - 1].includes('string.unquoted.block.yaml'), `the text after the action in '${line}'`);
+            assert.ok(scopes[last + 1][4].includes('string.unquoted.block.yaml'), `the line after '${line}'`);
+            assert.ok(scopes[last + 2][0].includes('entity.name.tag.yaml'), 'the next key keeps its scope');
+        }
+    });
+
     test("a block scalar can start with a blank line", () => {
         const scopes = scopesAt('data:\n  script: |\n\n    echo hi\n  next: value');
         assert.ok(scopes[3][4].includes('string.unquoted.block.yaml'));
