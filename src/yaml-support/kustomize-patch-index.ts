@@ -96,9 +96,12 @@ const outstandingReads = new Map<string, OutstandingReads>();
 // empty nothing is left to be answered.
 const activeWork = new Set<Promise<void>>();
 
-// The walks in progress, each with the paths renamed away since it began. It may have passed
-// a file there before the rename, so what it reports under them is out of date.
-const walksInProgress = new Set<{ readonly renamedAway: string[] }>();
+// How many scans are still walking the workspace, and the paths renamed away while any was,
+// each with when it last happened, in the order `seenAt` uses. A walk that began before then
+// may have passed a file there before the rename, so what it reports under the path is out
+// of date. Shared by all the walks and emptied when the last one returns.
+let walksInProgress = 0;
+const renamedAway = new Map<string, number>();
 
 let allPatchPaths = new Set<string>();
 
@@ -204,10 +207,11 @@ function filesDeleted(files: readonly vscode.Uri[]): Promise<void> {
 // this rename moves it from. So a rename during a walk always asks for another.
 function filesRenamed(files: readonly { readonly oldUri: vscode.Uri }[]): Promise<void> {
     const oldUris = files.map((file) => file.oldUri);
-    for (const { renamedAway } of walksInProgress) {
-        renamedAway.push(...oldUris.map((uri) => uri.fsPath));
+    if (walksInProgress > 0) {
+        const renamedAt = ++sightings;
+        oldUris.filter((uri) => uri.scheme === 'file').forEach((uri) => renamedAway.set(uri.fsPath, renamedAt));
     }
-    return dropKeysUnder(oldUris, walksInProgress.size > 0);
+    return dropKeysUnder(oldUris, walksInProgress > 0);
 }
 
 // Nothing is at the old paths any more, so every key under them goes now, before the
@@ -260,12 +264,15 @@ function track(work: Promise<void>): Promise<void> {
 async function scan(): Promise<void> {
     let kustomizations: vscode.Uri[];
     const walkedAt = ++sightings;
-    const walk = { renamedAway: [] as string[] };
-    walksInProgress.add(walk);
+    let outOfDate: string[] = [];
+    walksInProgress++;
     try {
         kustomizations = await forTesting.findFiles(KUSTOMIZATION_GLOB);
     } finally {
-        walksInProgress.delete(walk);
+        outOfDate = [...renamedAway].filter(([, renamedAt]) => renamedAt > walkedAt).map(([old]) => old);
+        if (--walksInProgress === 0) {
+            renamedAway.clear();
+        }
     }
 
     // What this scan will decide. The walk's results are a snapshot, and by the time it
@@ -279,7 +286,7 @@ async function scan(): Promise<void> {
     for (const uri of kustomizations) {
         // Compared as spelled, not as keys: after a case-only rename the two paths share a
         // key. If something is at the old path again, the rename's own scan finds it.
-        if (walk.renamedAway.some((old) => isAtOrUnder(uri.fsPath, old))) {
+        if (outOfDate.some((old) => isAtOrUnder(uri.fsPath, old))) {
             continue;
         }
         scope.set(normalisePath(uri.fsPath), { uri, seenAt: walkedAt });

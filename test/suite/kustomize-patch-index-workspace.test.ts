@@ -869,6 +869,30 @@ suite("Kustomize patch index, an event during a walk", () => {
             'the intermediate location stayed indexed');
     });
 
+    test("...a rename on another provider does not hide a local file at the same path", async function () {
+        this.timeout(20000);
+
+        const file = movableKustomization('moving-a');
+        let walks = 0;
+        let release: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        index.forTesting.findFiles = async (glob: string) => {
+            if (++walks > 1) {
+                throw new Error('the reconciling walk failed');
+            }
+            await held;
+            return [...await originalFindFiles(glob), file.at];
+        };
+
+        const running = index.forTesting.rescan();
+        const renaming = index.forTesting.filesRenamed([{ oldUri: fixtureUri('moving-a').with({ scheme: 'memfs' }) }]);
+        renaming.catch(() => undefined);
+        release!();
+        await running;
+        assert.strictEqual(true, index.isKustomizePatch(fixtureUri('moving-a', 'patch.yaml')),
+            'the walk ignored a local kustomization that was not renamed');
+    });
+
     // The event handlers do not wait for the scans they start.
     test("...a scan nobody waits for does not reject unhandled when it fails", async function () {
         this.timeout(20000);
