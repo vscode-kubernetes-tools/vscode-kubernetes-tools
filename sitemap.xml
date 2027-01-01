@@ -3,21 +3,21 @@
   xmlns:xhtml="http://www.w3.org/1999/xhtml">
   
   <url>
-    <loc>https://azure.github.io/vscode-kubernetes-tools/coming-soon/</loc>
+    <loc>https://vscode-kubernetes-tools.github.io/vscode-kubernetes-tools/coming-soon/</loc>
   </url>
   
   <url>
-    <loc>https://azure.github.io/vscode-kubernetes-tools/categories/</loc>
+    <loc>https://vscode-kubernetes-tools.github.io/vscode-kubernetes-tools/categories/</loc>
     <priority>0</priority>
   </url>
   
   <url>
-    <loc>https://azure.github.io/vscode-kubernetes-tools/tags/</loc>
+    <loc>https://vscode-kubernetes-tools.github.io/vscode-kubernetes-tools/tags/</loc>
     <priority>0</priority>
   </url>
   
   <url>
-    <loc>https://azure.github.io/vscode-kubernetes-tools/</loc>
+    <loc>https://vscode-kubernetes-tools.github.io/vscode-kubernetes-tools/</loc>
     <priority>0</priority>
   </url>
   
